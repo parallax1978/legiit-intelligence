@@ -15,9 +15,13 @@ interface TestOutcome {
 }
 
 async function postResearch(payload: Record<string, unknown>) {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (CRON_SECRET) {
+    headers.Authorization = `Bearer ${CRON_SECRET}`;
+  }
   const res = await fetch(`${BASE}/api/intelligence/research`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(payload),
   });
   const text = await res.text();

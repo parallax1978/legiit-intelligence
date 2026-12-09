@@ -34,7 +34,7 @@ export default function LoginPage() {
       setError(authErr.message);
       return;
     }
-    router.push("/account");
+    router.push("/");
     router.refresh();
   };
 
@@ -45,7 +45,7 @@ export default function LoginPage() {
           Sign in to Legiit Intelligence
         </h1>
         <p className="text-sm text-[#475467] dark:text-[#98A2B3]">
-          Access saved searches, watchlists, scoped API tokens, and connected X analytics.
+          Access personalized research briefings, saved reports, and your business profile.
         </p>
       </div>
 

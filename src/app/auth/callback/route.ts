@@ -5,8 +5,8 @@ import { getAppUrl } from "@/lib/env";
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
-  const nextPath = url.searchParams.get("next") ?? "/account";
-  const safeNext = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/account";
+  const nextPath = url.searchParams.get("next") ?? "/";
+  const safeNext = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
   const appUrl = getAppUrl();
 
   if (code) {

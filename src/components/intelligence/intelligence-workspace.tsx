@@ -387,7 +387,7 @@ export function IntelligenceWorkspace({
           {/* Platform Status Strip (Explicitly marking deferred platforms In Development) */}
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1 text-[11px] text-[#667085] dark:text-[#98A2B3]">
             <span className="inline-flex items-center gap-1 rounded-full bg-[#8A12DC]/10 px-2.5 py-0.5 font-semibold text-[#8A12DC] dark:text-[#F472C4]">
-              X — Active (Grok x_search)
+              X — Active (Live Grok Research)
             </span>
             {["Facebook", "Instagram", "TikTok", "YouTube"].map((p) => (
               <Link

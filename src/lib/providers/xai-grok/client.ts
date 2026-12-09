@@ -288,6 +288,7 @@ export class XaiGrokProvider implements SocialDataProvider {
     };
     operation: string;
     maxTurns?: number;
+    timeoutMs?: number;
   }): Promise<{
     body: XaiResponsesBody;
     httpStatus: number;
@@ -321,7 +322,7 @@ export class XaiGrokProvider implements SocialDataProvider {
         instructions: params.instructions,
         input: params.prompt,
         tools: [xSearchTool],
-        max_turns: params.maxTurns ?? 2,
+        max_turns: params.maxTurns ?? 1,
         text: {
           format: {
             type: "json_schema",
@@ -332,6 +333,7 @@ export class XaiGrokProvider implements SocialDataProvider {
         },
       }),
       cache: "no-store",
+      ...(params.timeoutMs ? { signal: AbortSignal.timeout(params.timeoutMs) } : {}),
     });
 
     const latencyMs = Date.now() - started;
@@ -652,6 +654,7 @@ export class XaiGrokProvider implements SocialDataProvider {
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_search_posts",
       maxTurns: options.maxTurns ?? 1,
+      timeoutMs: options.timeoutMs,
       jsonSchema: { name: "x_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         from_date: fromDate,
@@ -660,6 +663,7 @@ export class XaiGrokProvider implements SocialDataProvider {
       instructions: `Use x_search (x_keyword_search or x_semantic_search) to retrieve up to ${maxResults} real, recent, public ENGLISH X posts matching the topic.
 STRICT DATA INTEGRITY RULES:
 - ONLY return real posts actually returned by x_search right now with verbatim post text, exact numeric status IDs, and exact author handles.
+- Keep each post "text" verbatim up to the first 500 characters (if a post is a very long X article, copy the first 500 characters verbatim rather than streaming thousands of words) and keep "author_bio" under 140 characters.
 - NEVER invent posts, IDs, handles, bios, or numbers.
 - Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.`,
       prompt: `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,

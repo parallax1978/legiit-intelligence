@@ -99,6 +99,7 @@ export interface ProviderSearchOptions {
   endTime?: string;
   fullArchive?: boolean;
   maxTurns?: number;
+  timeoutMs?: number;
 }
 
 export interface ProviderSearchResult {

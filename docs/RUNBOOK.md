@@ -2,7 +2,7 @@
 
 ## 1. Architecture Overview
 - **Web & API**: Next.js 15 App Router on Vercel (`https://legiit-intelligence.vercel.app`)
-- **Self-Expanding Database & Auth**: Supabase Postgres 17 + RLS on all 36 tables (`tlqrfqqusbgoyclvpczg`, migrations `0001`–`0008`)
+- **Self-Expanding Database & Auth**: Supabase Postgres 17 + RLS on all 36 tables (`tlqrfqqusbgoyclvpczg`, migrations `0001`–`0009`)
 - **Autonomous Intelligence Engine (`XAI_API_KEY`)**:
   - Live public X research via `POST https://api.x.ai/v1/responses` (`x_search`: `x_keyword_search`, `x_semantic_search`, `x_user_search`, `x_thread_fetch`) with `tool_choice: "required"`, single-turn adaptive depth (`maxTurns: 1`), `query_dedupe_ledger`, and strict JSON Schema outputs
   - Multi-step intent planning, shared semantic research caching (`research_semantic_cache`), database-first sufficiency gating, zero-AI pre-filtering, semantic relevance gating, adaptive query refinement, report synthesis, content opportunity generation, and original content creation via `POST https://api.x.ai/v1/chat/completions` (`grok-4.20-0309-non-reasoning`)
@@ -10,9 +10,9 @@
 ## 2. Scheduled Autonomous Cron Endpoints (`vercel.json`)
 All cron routes validate `Authorization: Bearer <CRON_SECRET>` using constant-time comparison. Hourly ticks check `system_settings.intelligence_policy` before calling xAI (skipped checks incur `$0.00` xAI spend), allowing live frequency changes from `/admin` without redeployment:
 - `GET /api/cron/agents` (`0 * * * *`, gated by `agentRefreshHours`, default `6h`): Rotates across autonomous background intelligence missions (`trending_now`, `content_opportunities`, `controversial_discussions`).
-- `GET /api/cron/discover` (`30 * * * *`, gated by `discoveryIntervalHours`, default `6h`): Schedules demand-prioritized (`user_search_gap`) & yield-weighted discovery queries (`maxJobsPerCron`, `maxResultsPerSearch`) plus bounded fresh post metric refreshes (`freshRefreshMinutes`, `maxFreshPostsPerRefresh`).
+- `GET /api/cron/discover` (`30 * * * *`, gated by `discoveryIntervalHours`, default `6h`): Schedules public discovery queries prioritized by yield and rotation (`maxJobsPerCron`, `maxResultsPerSearch`) plus bounded fresh post metric refreshes (`freshRefreshMinutes`, `maxFreshPostsPerRefresh`).
 - `GET /api/cron/worker` (`*/30 * * * *`): Leases bounded durable Postgres jobs (`FOR UPDATE SKIP LOCKED`) with jittered retries and dead-letter handling (`$0` when queue empty).
-- `GET /api/cron/compliance` (`0 4 * * *`): Daily 24h-SLA compliance verification via `x_thread_fetch` and tombstone propagation.
+- `GET /api/cron/compliance` (`0 4 * * *`): Bounded daily compliance verification via `x_thread_fetch` and tombstone propagation.
 - `GET /api/cron/alerts` (`0 14 * * *`): Daily opt-in saved search digests (when `EMAIL_API_KEY` is configured).
 
 ## 3. Admin Operations (`/admin`)
@@ -26,3 +26,13 @@ Protected by server-side admin role authorization (`ADMIN_EMAILS=info@superstars
 ## 4. Incident Playbooks
 - **xAI Credits Exhausted (`402` or credit-depleted `403`)**: Workers halt cleanly (`CREDITS_EXHAUSTED`), log `xai_credits_exhausted_halt`, and prompt owner to replenish credits at `https://console.x.ai`.
 - **Rate Limit (`429`)**: Automatic `Retry-After` + jittered exponential backoff.
+
+## Account email and password recovery
+
+Supabase Auth sends signup confirmation and password recovery messages. The app’s Resend API integration is for optional digests and operations alerts. Verify Auth delivery separately even if those messages already work.
+
+In the Supabase project, enable email confirmation, configure custom SMTP with the approved sender domain, set the site URL to the app’s production origin, and allow the callback on production and approved staging origins. Check the SMTP provider’s sending-domain verification and delivery logs. Use a controlled inbox and no production credentials in local tests.
+
+The application accepts Supabase’s PKCE code redirects in the browser that requested the link. For links that also work in a different browser, use the existing callback with token-hash templates. The app passes an `emailRedirectTo` or `redirectTo` URL containing `flow` and `next`. In the Supabase confirmation template, link to `{{ .RedirectTo }}&amp;token_hash={{ .TokenHash }}&amp;type=signup`. In the password recovery template, link to `{{ .RedirectTo }}&amp;token_hash={{ .TokenHash }}&amp;type=recovery`. Disable click tracking on these messages so the provider preserves link parameters. Keep template and SMTP credentials in Supabase settings.
+
+On staging, verify account creation, delivery and resend, confirmation, redirect to the originally requested page, sign-in and sign-out, and password recovery through setting a new password. Verify the previous password fails and the new password works. Try used or expired links and confirm the app offers a fresh request. Confirm both same-browser and separate-browser behavior if deploying token-hash templates. These checks require an authorized test inbox and real Auth configuration.

@@ -1,5 +1,7 @@
 # Legiit Intelligence — Implementation & Launch Checklist
 
+This checklist records the pre-redesign release. See [the current release gates](RESEARCH_RELEASE.md).
+
 ## Core Product Architecture: Autonomous AI Social Intelligence Engine
 - [x] **Permanent Product Direction & Docs Updated**: `AGENTS.md`, `docs/SPEC.md`, `docs/LAUNCH.md`, `docs/START.md`, `docs/RUNBOOK.md`, `docs/X_PROVIDER_RIGHTS.md`, `docs/XAI_GROK_CAPABILITIES.md`, `docs/COST_AUDIT.md`, `docs/LIVE_ACCEPTANCE_RESULTS.md`, `README.md`, `.env.example`.
 - [x] **Exclusive xAI Grok API (`api.x.ai`, `XAI_API_KEY`)**: Permanently removed all Official X API (`api.x.com`, `X_BEARER_TOKEN`, X OAuth 2.0) and OpenAI dependencies; verified by static unit guard (`tests/unit/security.test.ts`) and live `/api/health`.

@@ -30,6 +30,9 @@ const VALID_FORMATS = new Set<ContentFormat>([
 ]);
 
 const VALID_POST_TYPES = new Set<PostType>(["original", "reply", "quote", "repost"]);
+const X_SNOWFLAKE_EPOCH_MS = 1_288_834_974_657;
+const MAX_X_STATUS_ID = (1n << 63n) - 1n;
+const DAY_MS = 86_400_000;
 
 const POST_ITEM_SCHEMA = {
   type: "object",
@@ -42,7 +45,6 @@ const POST_ITEM_SCHEMA = {
     "author_bio",
     "author_followers_count",
     "text",
-    "published_at",
     "language",
     "content_format",
     "post_type",
@@ -61,7 +63,6 @@ const POST_ITEM_SCHEMA = {
     author_bio: { type: ["string", "null"] },
     author_followers_count: { type: ["integer", "null"] },
     text: { type: "string" },
-    published_at: { type: ["string", "null"] },
     language: { type: "string" },
     content_format: {
       type: "string",
@@ -88,22 +89,6 @@ const XAI_POSTS_JSON_SCHEMA = {
     posts: {
       type: "array",
       items: POST_ITEM_SCHEMA,
-    },
-  },
-} as const;
-
-const XAI_REFRESH_POSTS_JSON_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["posts", "unavailable_ids"],
-  properties: {
-    posts: {
-      type: "array",
-      items: POST_ITEM_SCHEMA,
-    },
-    unavailable_ids: {
-      type: "array",
-      items: { type: "string" },
     },
   },
 } as const;
@@ -169,47 +154,63 @@ interface XaiResponsesBody {
 }
 
 function toNullableNonNegInt(val: unknown): number | null {
-  if (val === null || val === undefined || val === "") return null;
-  const n = typeof val === "number" ? val : Number(String(val).replace(/,/g, ""));
-  if (!Number.isFinite(n) || n < 0) return null;
-  return Math.round(n);
+  return typeof val === "number" && Number.isSafeInteger(val) && val >= 0 ? val : null;
 }
 
-function extractStatusId(externalId: unknown, url: unknown): string | null {
-  if (externalId !== null && externalId !== undefined) {
-    const s = String(externalId).trim();
-    if (/^\d{5,25}$/.test(s)) return s;
-  }
-  if (typeof url === "string") {
-    const m = url.match(/status\/(\d{5,25})/);
-    if (m?.[1]) return m[1];
-  }
-  return null;
+function parseStatusId(value: unknown): string | null {
+  if (typeof value !== "string" || !/^[1-9]\d{4,18}$/.test(value)) return null;
+  return BigInt(value) <= MAX_X_STATUS_ID ? value : null;
 }
 
-export function extractXStatusUrlsFromResponsesBody(body: XaiResponsesBody): Set<string> {
-  const statusIds = new Set<string>();
-  const pattern = /https?:\/\/(?:x|twitter)\.com\/[A-Za-z0-9_]+\/status\/(\d{5,25})/gi;
+interface XPostReference {
+  externalId: string;
+  author: string | null;
+  canonicalUrl: string;
+}
 
-  const scan = (text: string | undefined) => {
-    if (!text) return;
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(text)) !== null) {
-      if (match[1]) statusIds.add(match[1]);
-    }
+function parseXPostReference(value: unknown): XPostReference | null {
+  if (typeof value !== "string") return null;
+  const match = value.trim().match(
+    /^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:i\/web|([a-z0-9_]{1,15}))\/status\/([1-9]\d{4,18})\/?(?:[?#][^\s]*)?$/i
+  );
+  const externalId = parseStatusId(match?.[2]);
+  if (!match || !externalId) return null;
+  const author = match[1] && match[1].toLowerCase() !== "i" ? match[1] : null;
+  return {
+    externalId,
+    author,
+    canonicalUrl: buildCanonicalXPostUrl(author ?? "i", externalId),
   };
+}
+
+function extractPostCitations(body: XaiResponsesBody): Map<string, XPostReference[]> {
+  const references = new Map<string, XPostReference[]>();
+  function addCitation(value: unknown) {
+    const reference = parseXPostReference(value);
+    if (!reference) return;
+    const existing = references.get(reference.externalId) ?? [];
+    existing.push(reference);
+    references.set(reference.externalId, existing);
+  }
 
   for (const c of body.citations ?? []) {
-    scan(typeof c === "string" ? c : c?.url);
+    addCitation(typeof c === "string" ? c : c?.url);
   }
   for (const item of body.output ?? []) {
     for (const part of item.content ?? []) {
       for (const ann of part.annotations ?? []) {
-        scan(ann.url);
+        if (ann.type === "url_citation") addCitation(ann.url);
       }
     }
   }
-  return statusIds;
+  return references;
+}
+
+function timestampFromStatusId(id: string, now: number): number | null {
+  // Current X status IDs are Snowflakes. Older sequential IDs lack a timestamp.
+  if (id.length < 16) return null;
+  const timestamp = Number(BigInt(id) >> 22n) + X_SNOWFLAKE_EPOCH_MS;
+  return timestamp <= now ? timestamp : null;
 }
 
 export function extractOutputTextFromResponsesBody(body: XaiResponsesBody): string {
@@ -244,10 +245,10 @@ function parseJsonFromModelText(raw: string): unknown {
  * `x_user_search`, and `x_thread_fetch`) with strict JSON Schema structured outputs.
  *
  * Verified integrity guarantees:
- * - `tool_choice: "required"` forces live `x_search` execution so Grok never answers from memory.
- * - Live fetch counts (`x_posts_fetched` / `x_users_fetched`) are verified when returned by xAI.
- * - Every returned post ID is cross-checked against `x_search` citation annotations when present.
- * - Unobserved metrics stay strictly `null` (never coerced to 0 or guessed).
+ * - Requests require native `x_search` and explicit zero-fetch responses leave no evidence.
+ * - Every accepted post matches an X status URL supplied in provider citation metadata.
+ * - Post excerpts, metrics, and handles lacking a named citation are reported by Grok.
+ * - Missing and invalid metrics stay `null`.
  * - Non-English posts are excluded on ingestion.
  * - Exact USD cost is recorded from `usage.cost_in_usd_ticks / 1e10`.
  */
@@ -333,7 +334,7 @@ export class XaiGrokProvider implements SocialDataProvider {
         },
       }),
       cache: "no-store",
-      ...(params.timeoutMs ? { signal: AbortSignal.timeout(params.timeoutMs) } : {}),
+      signal: AbortSignal.timeout(params.timeoutMs ?? 22_000),
     });
 
     const latencyMs = Date.now() - started;
@@ -404,16 +405,24 @@ export class XaiGrokProvider implements SocialDataProvider {
     endpoint: string,
     operation: string,
     httpStatus: number,
-    latencyMs: number
+    latencyMs: number,
+    selection: {
+      maxResults: number;
+      startAt?: number;
+      endAt?: number;
+      afterId?: bigint;
+      username?: string;
+      requestedIds?: ReadonlySet<string>;
+    }
   ): {
     posts: NormalizedPost[];
     profiles: NormalizedProfile[];
-    unavailableIds: string[];
     filteredNonEnglishCount: number;
     usage: ProviderUsageEvent;
   } {
-    const fetchedAt = new Date().toISOString();
-    const citedStatusIds = extractXStatusUrlsFromResponsesBody(body);
+    const now = Date.now();
+    const fetchedAt = new Date(now).toISOString();
+    const citedPosts = extractPostCitations(body);
     const rawText = extractOutputTextFromResponsesBody(body);
     const toolDetails = body.usage?.server_side_tool_usage_details;
 
@@ -424,23 +433,14 @@ export class XaiGrokProvider implements SocialDataProvider {
       toolDetails.x_posts_fetched === 0;
 
     let rawPostList: Record<string, unknown>[] = [];
-    let unavailableIds: string[] = [];
     if (!confirmedZeroFetch) {
       try {
-        const json = parseJsonFromModelText(rawText) as {
-          posts?: unknown;
-          unavailable_ids?: unknown;
-        };
+        const json = parseJsonFromModelText(rawText) as { posts?: unknown };
         if (Array.isArray(json?.posts)) {
           rawPostList = json.posts.filter(
             (item): item is Record<string, unknown> =>
               typeof item === "object" && item !== null
           );
-        }
-        if (Array.isArray(json?.unavailable_ids)) {
-          unavailableIds = json.unavailable_ids
-            .map((id) => String(id).trim())
-            .filter((id) => /^\d{5,25}$/.test(id));
         }
       } catch {
         rawPostList = [];
@@ -453,31 +453,39 @@ export class XaiGrokProvider implements SocialDataProvider {
     let filteredNonEnglishCount = 0;
 
     for (const item of rawPostList) {
-      const lang = String(item.language ?? "en").toLowerCase();
-      if (!lang.startsWith("en")) {
+      if (posts.length >= selection.maxResults) break;
+      if (typeof item.language !== "string" || !/^en(?:-[a-z]{2})?$/i.test(item.language)) {
         filteredNonEnglishCount += 1;
         continue;
       }
 
-      const externalId = extractStatusId(item.external_id, item.url);
+      const externalId = parseStatusId(item.external_id);
       if (!externalId || seenPostIds.has(externalId)) continue;
+      if (selection.requestedIds && !selection.requestedIds.has(externalId)) continue;
+      if (selection.afterId !== undefined && BigInt(externalId) <= selection.afterId) continue;
 
-      // Strictly ground against citation annotations returned by x_search when present
-      if (citedStatusIds.size > 0 && !citedStatusIds.has(externalId)) {
-        continue;
-      }
+      const publishedAt = timestampFromStatusId(externalId, now);
+      if (publishedAt === null || publishedAt < (selection.startAt ?? 0) ||
+          publishedAt > (selection.endAt ?? now)) continue;
+      const username = typeof item.author_username === "string"
+        ? item.author_username.trim().replace(/^@/, "")
+        : "";
+      if (!/^[a-z0-9_]{1,15}$/i.test(username) || username.toLowerCase() === "i") continue;
+      if (selection.username && selection.username.toLowerCase() !== username.toLowerCase()) continue;
+
+      const claimedUrl = parseXPostReference(item.url);
+      if (claimedUrl?.externalId !== externalId ||
+          (claimedUrl.author && claimedUrl.author.toLowerCase() !== username.toLowerCase())) continue;
+
+      const citations = citedPosts.get(externalId);
+      const namedCitations = citations?.filter((citation) => citation.author !== null) ?? [];
+      const verifiedCitation = namedCitations.length > 0
+        ? namedCitations.find((citation) => citation.author?.toLowerCase() === username.toLowerCase())
+        : citations?.[0];
+      if (!verifiedCitation) continue;
 
       const text = typeof item.text === "string" ? item.text.trim() : "";
       if (!text) continue;
-
-      const rawUser =
-        typeof item.author_username === "string"
-          ? item.author_username
-          : typeof item.url === "string"
-            ? (item.url.match(/x\.com\/([A-Za-z0-9_]+)\/status/i)?.[1] ?? "")
-            : "";
-      const username = sanitizeUsername(rawUser);
-      if (!username || username.toLowerCase() === "i") continue;
 
       seenPostIds.add(externalId);
       const authorExternalId = `handle:${username.toLowerCase()}`;
@@ -534,12 +542,6 @@ export class XaiGrokProvider implements SocialDataProvider {
       if (quotes !== null) rawMetricKeys.push("quote_count");
       if (bookmarks !== null) rawMetricKeys.push("bookmark_count");
 
-      const publishedRaw = typeof item.published_at === "string" ? item.published_at : null;
-      const publishedIso =
-        publishedRaw && !Number.isNaN(new Date(publishedRaw).getTime())
-          ? new Date(publishedRaw).toISOString()
-          : fetchedAt;
-
       posts.push({
         platformSlug: "x",
         externalId,
@@ -549,10 +551,10 @@ export class XaiGrokProvider implements SocialDataProvider {
         contentFormat,
         postType,
         language: "en",
-        publishedAt: publishedIso,
+        publishedAt: new Date(publishedAt).toISOString(),
         conversationId: null,
         referencedPostExternalId: null,
-        canonicalUrl: buildCanonicalXPostUrl(username, externalId),
+        canonicalUrl: verifiedCitation.canonicalUrl,
         hasMedia: contentFormat === "image" || contentFormat === "video",
         mediaTypes:
           contentFormat === "image"
@@ -579,6 +581,7 @@ export class XaiGrokProvider implements SocialDataProvider {
           provider: "xai_grok",
           endpoint,
           fetchedAt,
+          citationUrl: verifiedCitation.canonicalUrl,
         },
       });
     }
@@ -588,7 +591,7 @@ export class XaiGrokProvider implements SocialDataProvider {
     const tokensOut = body.usage?.output_tokens ?? 0;
     const reasoningTokens = body.usage?.output_tokens_details?.reasoning_tokens ?? 0;
     const xSearchCalls = toolDetails?.x_search_calls ?? 1;
-    const xPostsFetched = toolDetails?.x_posts_fetched ?? posts.length;
+    const xPostsFetched = toolDetails?.x_posts_fetched ?? rawPostList.length;
     const xUsersFetched = toolDetails?.x_users_fetched ?? 0;
 
     const cost = computeCostBreakdown({
@@ -605,7 +608,6 @@ export class XaiGrokProvider implements SocialDataProvider {
     return {
       posts,
       profiles: Array.from(profileMap.values()),
-      unavailableIds,
       filteredNonEnglishCount,
       usage: {
         provider: "xai_grok",
@@ -647,9 +649,16 @@ export class XaiGrokProvider implements SocialDataProvider {
       .replace(/\s+/g, " ")
       .trim();
     const maxResults = Math.max(5, Math.min(options.maxResults ?? 8, 12));
-    const fromDate =
-      options.startTime?.slice(0, 10) ??
-      new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+    const now = Date.now();
+    const sinceId = parseStatusId(options.sinceId);
+    const sinceTime = sinceId ? timestampFromStatusId(sinceId, now) : null;
+    const requestedStart = options.startTime ? Date.parse(options.startTime) : NaN;
+    const defaultStart = new Date(now - 7 * DAY_MS).setUTCHours(0, 0, 0, 0);
+    const startAt = Math.max(
+      Number.isFinite(requestedStart) ? requestedStart : defaultStart,
+      sinceTime ?? -Infinity
+    );
+    const endAt = options.endTime ? Date.parse(options.endTime) : NaN;
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_search_posts",
@@ -657,8 +666,8 @@ export class XaiGrokProvider implements SocialDataProvider {
       timeoutMs: options.timeoutMs,
       jsonSchema: { name: "x_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
-        from_date: fromDate,
-        to_date: options.endTime?.slice(0, 10),
+        from_date: new Date(startAt).toISOString().slice(0, 10),
+        to_date: Number.isFinite(endAt) ? new Date(endAt).toISOString().slice(0, 10) : undefined,
       },
       instructions: `Execute ONE focused x_search call (x_semantic_search or x_keyword_search; do NOT call x_thread_fetch) to retrieve up to ${maxResults} real, recent, public ENGLISH X posts matching the topic.
 STRICT DATA INTEGRITY RULES:
@@ -674,15 +683,24 @@ STRICT DATA INTEGRITY RULES:
       "/v1/responses#x_search",
       "xai_search_posts",
       httpStatus,
-      latencyMs
+      latencyMs,
+      {
+        maxResults,
+        startAt,
+        endAt: Number.isFinite(endAt) ? endAt : undefined,
+        afterId: sinceId && sinceTime !== null ? BigInt(sinceId) : undefined,
+      }
     );
 
+    const orderedIds = normalized.posts
+      .map((post) => BigInt(post.externalId))
+      .sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
     return {
       posts: normalized.posts,
       profiles: normalized.profiles,
       nextToken: null,
-      newestId: normalized.posts[0]?.externalId ?? null,
-      oldestId: normalized.posts[normalized.posts.length - 1]?.externalId ?? null,
+      newestId: orderedIds[0]?.toString() ?? null,
+      oldestId: orderedIds.at(-1)?.toString() ?? null,
       resultCount: normalized.posts.length,
       filteredNonEnglishCount: normalized.filteredNonEnglishCount,
       usage: normalized.usage,
@@ -894,6 +912,7 @@ STRICT DATA INTEGRITY RULES:
         : externalUserId
     );
     const maxResults = Math.max(5, Math.min(options.maxResults ?? 10, 12));
+    const startAt = new Date(Date.now() - 30 * DAY_MS).setUTCHours(0, 0, 0, 0);
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_user_timeline",
@@ -901,7 +920,7 @@ STRICT DATA INTEGRITY RULES:
       jsonSchema: { name: "x_timeline_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         allowed_x_handles: [cleanHandle],
-        from_date: new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10),
+        from_date: new Date(startAt).toISOString().slice(0, 10),
       },
       instructions: `Use x_search to fetch up to ${maxResults} recent public ENGLISH posts authored by @${cleanHandle}.
 STRICT DATA INTEGRITY RULES:
@@ -915,7 +934,8 @@ STRICT DATA INTEGRITY RULES:
       "/v1/responses#x_search",
       "xai_user_timeline",
       httpStatus,
-      latencyMs
+      latencyMs,
+      { maxResults, startAt, username: cleanHandle }
     );
 
     return {
@@ -928,10 +948,9 @@ STRICT DATA INTEGRITY RULES:
   }
 
   async batchLookupPosts(externalPostIds: string[]): Promise<ProviderBatchPostsResult> {
-    const bounded = externalPostIds
-      .map((id) => String(id).trim())
-      .filter((id) => /^\d{5,25}$/.test(id))
-      .slice(0, 6);
+    const bounded = Array.from(new Set(
+      externalPostIds.map(parseStatusId).filter((id): id is string => id !== null)
+    )).slice(0, 6);
 
     if (bounded.length === 0) {
       return {
@@ -965,12 +984,11 @@ STRICT DATA INTEGRITY RULES:
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_batch_lookup_posts",
       maxTurns: 1,
-      jsonSchema: { name: "x_refresh_posts_payload", schema: XAI_REFRESH_POSTS_JSON_SCHEMA },
+      jsonSchema: { name: "x_refresh_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       instructions: `You MUST call x_thread_fetch via x_search for each requested post ID to fetch its current live text and observed public metrics.
 STRICT DATA INTEGRITY RULES:
 - ONLY return live posts verified by x_thread_fetch right now.
-- Return null for any unobserved metric.
-- If a requested post ID is confirmed deleted, suspended, or protected by x_thread_fetch, include that ID in unavailable_ids.`,
+- Return null for any unobserved metric. Omit posts that were not returned by the tool.`,
       prompt: `Call x_thread_fetch to check current live status and metrics for X post IDs: ${bounded.join(", ")}`,
     });
 
@@ -979,21 +997,15 @@ STRICT DATA INTEGRITY RULES:
       "/v1/responses#x_thread_fetch",
       "xai_batch_lookup_posts",
       httpStatus,
-      latencyMs
+      latencyMs,
+      { maxResults: bounded.length, requestedIds: new Set(bounded) }
     );
-
-    const boundedSet = new Set(bounded);
-    const unavailablePostIds = normalized.unavailableIds
-      .filter((id) => boundedSet.has(id))
-      .map((externalId) => ({
-        externalId,
-        reason: "Post unavailable or deleted per Grok x_thread_fetch check.",
-      }));
 
     return {
       posts: normalized.posts,
       profiles: normalized.profiles,
-      unavailablePostIds,
+      // Grok returns citations for found posts. A missing result cannot confirm removal.
+      unavailablePostIds: [],
       usage: normalized.usage,
     };
   }

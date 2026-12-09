@@ -28,12 +28,13 @@ export async function getCurrentUserProfile(): Promise<UserProfileRecord | null>
 
   const allowlist = getAdminEmailAllowlist();
   const isAllowlistedAdmin =
-    Boolean(user.email) && allowlist.has(user.email!.toLowerCase());
+    Boolean(user.email_confirmed_at && user.email && allowlist.has(user.email.toLowerCase()));
   const role: "user" | "admin" =
     profile.role === "admin" || isAllowlistedAdmin ? "admin" : "user";
 
   return {
     ...(profile as UserProfileRecord),
+    email: user.email ?? "",
     role,
   };
 }

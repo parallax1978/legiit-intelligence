@@ -1,9 +1,17 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUserProfile, verifyCronAuthorization } from "@/lib/auth/session";
+import { verifyCronAuthorization } from "@/lib/auth/session";
 import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limiter";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { runAutonomousIntelligenceResearch } from "@/lib/intelligence/engine";
+import {
+  createResearchGuest,
+  getResearchViewer,
+  PRIVATE_RESEARCH_HEADERS,
+  RESEARCH_GUEST_COOKIE,
+  RESEARCH_GUEST_COOKIE_MAX_AGE,
+  ResearchSessionError,
+} from "@/lib/intelligence/session-access";
 import type { UserBusinessContext } from "@/lib/intelligence/types";
 
 export const dynamic = "force-dynamic";
@@ -42,15 +50,37 @@ export async function POST(request: Request) {
   }
 
   const isAuthorizedSystemCheck = verifyCronAuthorization(request);
-  const user = await getCurrentUserProfile();
-  const limit = user?.role === "admin" ? 500 : user ? Math.max(user.daily_ai_quota, 50) : 20;
+  const { user, viewer } = await getResearchViewer();
+  const canOverrideSearch = isAuthorizedSystemCheck || user?.role === "admin";
+  if (!canOverrideSearch && (parsed.data.forceLiveSearch || parsed.data.initialQueryOverride)) {
+    return NextResponse.json(
+      { error: "This research override requires administrator access." },
+      { status: 403, headers: PRIVATE_RESEARCH_HEADERS }
+    );
+  }
+  const db = createServiceRoleClient();
+  if (!db) {
+    return NextResponse.json({ error: "Research is temporarily unavailable." }, { status: 503 });
+  }
+  const newGuest = user || viewer.guestOwnerHash || parsed.data.sessionId
+    ? null
+    : createResearchGuest();
+  if (newGuest) viewer.guestOwnerHash = newGuest.guestOwnerHash;
+  const limit = user?.role === "admin" ? 500 : user?.daily_ai_quota ?? 20;
   const quota = isAuthorizedSystemCheck
     ? { allowed: true, used: 0, remaining: 500, limit: 500 }
     : await checkAndConsumeQuota({
         subjectKey: user ? `user:${user.id}` : buildPublicSubjectKey(request),
         quotaType: "ai_research",
         limit,
-      });
+        requireDatabase: true,
+      }).catch(() => null);
+  if (!quota) {
+    return NextResponse.json(
+      { error: "Research is temporarily unavailable. Try again shortly." },
+      { status: 503, headers: PRIVATE_RESEARCH_HEADERS }
+    );
+  }
 
   if (!quota.allowed) {
     return NextResponse.json(
@@ -65,22 +95,18 @@ export async function POST(request: Request) {
   // Merge stored natural-language business profile for signed-in users
   let mergedBiz: UserBusinessContext = { ...(parsed.data.businessContext ?? {}) };
   if (user) {
-    const db = createServiceRoleClient();
-    if (db) {
-      const { data: bp } = await db
-        .from("user_business_profiles")
-        .select("business_description, target_audience, niche_interests, content_objectives")
-        .eq("user_id", user.id)
-        .maybeSingle();
-      if (bp) {
-        mergedBiz = {
-          businessDescription:
-            mergedBiz.businessDescription || String(bp.business_description || ""),
-          targetAudience: mergedBiz.targetAudience || String(bp.target_audience || ""),
-          nicheInterests: mergedBiz.nicheInterests || String(bp.niche_interests || ""),
-          contentObjectives: mergedBiz.contentObjectives || String(bp.content_objectives || ""),
-        };
-      }
+    const { data: bp } = await db
+      .from("user_business_profiles")
+      .select("business_description, target_audience, niche_interests, content_objectives")
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (bp) {
+      mergedBiz = {
+        businessDescription: mergedBiz.businessDescription || String(bp.business_description || ""),
+        targetAudience: mergedBiz.targetAudience || String(bp.target_audience || ""),
+        nicheInterests: mergedBiz.nicheInterests || String(bp.niche_interests || ""),
+        contentObjectives: mergedBiz.contentObjectives || String(bp.content_objectives || ""),
+      };
     }
   }
 
@@ -89,25 +115,42 @@ export async function POST(request: Request) {
       prompt: parsed.data.prompt,
       sessionId: parsed.data.sessionId ?? null,
       userId: user?.id ?? null,
+      guestOwnerHash: viewer.guestOwnerHash,
       businessContext: mergedBiz,
       forceLiveSearch: parsed.data.forceLiveSearch,
       initialQueryOverride: parsed.data.initialQueryOverride,
     });
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       ...result,
       quota: { remaining: quota.remaining, limit: quota.limit },
-    });
+    }, { headers: PRIVATE_RESEARCH_HEADERS });
+    if (newGuest) {
+      response.cookies.set(RESEARCH_GUEST_COOKIE, newGuest.token, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "lax",
+        path: "/",
+        maxAge: RESEARCH_GUEST_COOKIE_MAX_AGE,
+      });
+    }
+    return response;
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Autonomous intelligence research failed.";
-    const isCredits = /credits|spending limit|balance/i.test(message);
+    if (err instanceof ResearchSessionError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: err.status, headers: PRIVATE_RESEARCH_HEADERS }
+      );
+    }
+    const isCredits = err instanceof Error && /credits|spending limit|balance/i.test(err.message);
+    const code = isCredits ? "XAI_CREDITS_EXHAUSTED" : "INTELLIGENCE_ERROR";
+    console.error("[research] Research request failed", code);
     return NextResponse.json(
       {
-        error: message,
-        code: isCredits ? "XAI_CREDITS_EXHAUSTED" : "INTELLIGENCE_ERROR",
+        error: "Research is temporarily unavailable. Try again shortly.",
+        code,
       },
-      { status: isCredits ? 402 : 502 }
+      { status: isCredits ? 402 : 502, headers: PRIVATE_RESEARCH_HEADERS }
     );
   }
 }

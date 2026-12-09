@@ -1,28 +1,35 @@
 import { NextResponse } from "next/server";
-import { getCurrentUserProfile } from "@/lib/auth/session";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import {
+  getResearchViewer,
+  PRIVATE_RESEARCH_HEADERS,
+  researchOwnerFilter,
+} from "@/lib/intelligence/session-access";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   const db = createServiceRoleClient();
-  if (!db) return NextResponse.json({ sessions: [] });
+  const { viewer } = await getResearchViewer();
+  const ownerFilter = researchOwnerFilter(viewer);
+  const options = { headers: PRIVATE_RESEARCH_HEADERS };
+  if (!db || !ownerFilter) return NextResponse.json({ sessions: [] }, options);
 
-  const user = await getCurrentUserProfile();
-  let query = db
+  const { data, error } = await db
     .from("research_sessions")
     .select(
-      "id, share_slug, title, initial_objective, turn_count, total_verified_sources, latest_summary, created_at, updated_at"
+      "id, share_slug:id, title:initial_objective, initial_objective, turn_count, created_at, updated_at"
     )
+    .or(ownerFilter)
     .order("updated_at", { ascending: false })
     .limit(20);
 
-  if (user) {
-    query = query.or(`user_id.eq.${user.id},is_public.eq.true`);
-  } else {
-    query = query.eq("is_public", true);
+  if (error) {
+    return NextResponse.json(
+      { error: "Research history is temporarily unavailable." },
+      { ...options, status: 503 }
+    );
   }
 
-  const { data } = await query;
-  return NextResponse.json({ sessions: data ?? [] });
+  return NextResponse.json({ sessions: data ?? [] }, options);
 }

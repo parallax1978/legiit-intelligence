@@ -1,75 +1,40 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
 export const metadata: Metadata = {
   title: "Privacy Policy",
-  description: "How Legiit Intelligence processes account data, public X posts, and isolated connected-account analytics.",
+  description: "How Legiit Intelligence handles your account, research, and public sources.",
   alternates: { canonical: "/privacy" },
 };
 
 export default function PrivacyPage() {
   return (
-    <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-12 space-y-6">
-      <h1 className="text-3xl font-bold text-[#101828] dark:text-white">Privacy Policy</h1>
-      <p className="text-xs text-[#667085]">Last updated: December 2026</p>
+    <article className="mx-auto max-w-3xl space-y-6 px-4 py-12 sm:px-6 lg:px-8">
+      <h1 className="text-3xl font-semibold text-[#101828] dark:text-white">Privacy Policy</h1>
+      <p className="text-xs text-[#475467] dark:text-[#D0D5DD]">Last updated December 2026</p>
 
-      <div className="surface-card rounded-2xl p-6 space-y-5 text-sm text-[#344054] dark:text-[#D0D5DD] leading-relaxed">
+      <div className="surface-card space-y-6 rounded-2xl p-6 text-sm leading-relaxed text-[#344054] dark:text-[#D0D5DD]">
         <section className="space-y-1.5">
-          <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            1. Account & Workspace Data
-          </h2>
-          <p>
-            When you create a free Legiit Intelligence account, we store your email address,
-            optional display name, saved searches, bookmarks, watchlists, referral attribution,
-            and hashed API tokens (SHA-256; raw tokens are never stored in plaintext). We do not
-            collect payment cards or billing details.
-          </p>
+          <h2 className="text-base font-semibold text-[#101828] dark:text-white">Your account</h2>
+          <p>Supabase handles your email address, sign-in, and password recovery. We store your research preferences and account settings. Accounts may also contain saved searches, bookmarks, tracked public handles, and developer token records. We store token hashes for validation.</p>
         </section>
-
         <section className="space-y-1.5">
-          <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            2. Public X Data Processing &amp; Deletion Compliance
-          </h2>
-          <p>
-            Legiit Intelligence indexes only public English posts retrieved via the xAI Grok API
-            (<code>api.x.ai</code>) with its native <code>x_search</code> tool when collection is
-            enabled. We do not store raw media binaries or private direct messages. If a post or
-            account is deleted, protected, suspended, or requested for removal, we propagate
-            tombstones and redact stored content within 24 hours.
-          </p>
+          <h2 className="text-base font-semibold text-[#101828] dark:text-white">Your research and how we use it</h2>
+          <p>We store your questions, optional business context, and reports to support follow-up research. Signed-in research is linked to your account. Guest research uses a cookie in the browser where you ran it.</p>
+          <p>To answer your questions, we send research prompts, relevant conversation context, and any business details you provide for the request to xAI Grok. Keep confidential material and personal information out of research requests.</p>
         </section>
-
         <section className="space-y-1.5">
-          <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            3. Tracked Own-Handle Workspace Isolation
-          </h2>
-          <p>
-            If you link your public X handle in your account workspace, public post metrics
-            retrieved via xAI Grok <code>x_search</code> are stored in isolated per-user tables
-            protected by Postgres Row-Level Security and are never shared across users.
-          </p>
+          <h2 className="text-base font-semibold text-[#101828] dark:text-white">Public sources</h2>
+          <p>We retrieve public English-language content from X using Grok and may store eligible findings for later research. Our reports link to sources and include AI analysis. If a source is removed or protected, previously stored material may take time to update.</p>
         </section>
-
         <section className="space-y-1.5">
-          <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            4. AI Processing
-          </h2>
+          <h2 className="text-base font-semibold text-[#101828] dark:text-white">Your choices</h2>
           <p>
-            xAI Grok APIs are used for topic classification, natural-language filter translation,
-            grounded citation summaries, and qualitative content assessments. Verified numeric
-            metrics are always displayed separately from AI assessments.
-          </p>
-        </section>
-
-        <section className="space-y-1.5">
-          <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            5. Disconnect &amp; Account Deletion
-          </h2>
-          <p>
-            You may remove any tracked handle (purging stored snapshots) or permanently delete your
-            entire Legiit Intelligence account at any time from <code>/account</code>.
+            You can edit your research preferences and request permanent deletion of your account and associated research from{" "}
+            <Link href="/account" className="font-medium text-[#7410B8] underline dark:text-[#F472C4]">Account settings</Link>.
           </p>
         </section>
       </div>
-    </div>
+    </article>
   );
 }

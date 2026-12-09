@@ -127,6 +127,9 @@ describe("Semantic Cache Keys & Deterministic Pre-Filter", () => {
 
 describe("XaiGrokProvider Full Token & Tool Telemetry Capture", () => {
   it("extracts input, cached, output, reasoning tokens, x_search counts, and actual provider cost", async () => {
+    const publishedAt = Date.now() - 3_600_000;
+    const postId = ((BigInt(publishedAt) - 1_288_834_974_657n) << 22n).toString();
+    const postUrl = `https://x.com/seopro/status/${postId}`;
     const mockFetch = async () =>
       new Response(
         JSON.stringify({
@@ -134,14 +137,13 @@ describe("XaiGrokProvider Full Token & Tool Telemetry Capture", () => {
           output_text: JSON.stringify({
             posts: [
               {
-                external_id: "1999111222333444555",
-                url: "https://x.com/seopro/status/1999111222333444555",
+                external_id: postId,
+                url: postUrl,
                 author_username: "seopro",
                 author_display_name: "SEO Pro",
                 author_bio: "Organic growth",
                 author_followers_count: 14500,
                 text: "Technical SEO internal link pruning doubled crawl efficiency across 12 client domains.",
-                published_at: "2026-12-08T10:00:00Z",
                 language: "en",
                 content_format: "text",
                 post_type: "original",
@@ -154,7 +156,7 @@ describe("XaiGrokProvider Full Token & Tool Telemetry Capture", () => {
               },
             ],
           }),
-          citations: ["https://x.com/seopro/status/1999111222333444555"],
+          citations: [postUrl],
           usage: {
             input_tokens: 9600,
             output_tokens: 1120,

@@ -1,9 +1,17 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUserProfile, verifyCronAuthorization } from "@/lib/auth/session";
+import { verifyCronAuthorization } from "@/lib/auth/session";
 import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limiter";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { generateOriginalContentFromResearch } from "@/lib/intelligence/content-generator";
+import { isCitedResearchSource } from "@/lib/intelligence/evidence";
+import { loadResearchHistory } from "@/lib/intelligence/research-history";
+import {
+  filterActiveResearchSources,
+  getResearchViewer,
+  PRIVATE_RESEARCH_HEADERS,
+  researchOwnerFilter,
+} from "@/lib/intelligence/session-access";
 import type {
   ContentOpportunity,
   RelevanceEvaluatedPost,
@@ -21,14 +29,14 @@ const GenerateSchema = z.object({
   topicFocus: z.string().max(400).optional(),
   opportunity: z
     .object({
-      proposedTopic: z.string(),
-      intendedAudience: z.string(),
-      suggestedHook: z.string(),
-      recommendedFormat: z.string(),
-      whyOpportunityExists: z.string(),
-      supportingResearch: z.string(),
+      proposedTopic: z.string().max(220),
+      intendedAudience: z.string().max(220),
+      suggestedHook: z.string().max(400),
+      recommendedFormat: z.string().max(100),
+      whyOpportunityExists: z.string().max(800),
+      supportingResearch: z.string().max(1000),
       lifecycleStage: z.enum(["emerging", "established", "declining"]),
-      supportingSourceUrls: z.array(z.string()),
+      supportingSourceUrls: z.array(z.string().max(180)).max(12),
     })
     .optional()
     .nullable(),
@@ -56,52 +64,84 @@ export async function POST(request: Request) {
   }
 
   const isAuthorizedSystemCheck = verifyCronAuthorization(request);
-  const user = await getCurrentUserProfile();
-  const limit = user?.role === "admin" ? 500 : user ? Math.max(user.daily_ai_quota, 60) : 30;
-  const quota = isAuthorizedSystemCheck
-    ? { allowed: true, used: 0, remaining: 500, limit: 500 }
-    : await checkAndConsumeQuota({
-        subjectKey: user ? `user:${user.id}` : buildPublicSubjectKey(request),
-        quotaType: "ai_research",
-        limit,
-      });
-  if (!quota.allowed) {
-    return NextResponse.json({ error: "Daily generation allowance reached." }, { status: 429 });
-  }
+  const { user, viewer } = await getResearchViewer();
+  const headers = PRIVATE_RESEARCH_HEADERS;
 
   let verifiedSources: RelevanceEvaluatedPost[] = [];
   let researchSummary = parsed.data.topicFocus ?? "";
   let businessContext: UserBusinessContext = { ...(parsed.data.businessContext ?? {}) };
 
   const db = createServiceRoleClient();
-  if (db && parsed.data.sessionId) {
-    const [{ data: sess }, { data: turns }] = await Promise.all([
-      db
-        .from("research_sessions")
-        .select("latest_summary, business_context")
-        .eq("id", parsed.data.sessionId)
-        .maybeSingle(),
-      db
-        .from("research_turns")
-        .select("verified_sources")
-        .eq("session_id", parsed.data.sessionId)
-        .order("turn_index", { ascending: false })
-        .limit(3),
-    ]);
-    if (sess?.latest_summary) researchSummary = String(sess.latest_summary);
-    if (sess?.business_context) {
+  if (!db) {
+    return NextResponse.json({ error: "Drafting is temporarily unavailable." }, { status: 503, headers });
+  }
+  if (parsed.data.sessionId) {
+    const filter = researchOwnerFilter(viewer);
+    if (!filter) {
+      return NextResponse.json({ error: "Research session not found." }, { status: 404, headers });
+    }
+    const { data: sess, error } = await db
+      .from("research_sessions")
+      .select("id, latest_summary, business_context, turn_count")
+      .eq("id", parsed.data.sessionId)
+      .or(filter)
+      .maybeSingle();
+    if (error) {
+      return NextResponse.json({ error: "Research history is temporarily unavailable." }, { status: 503, headers });
+    }
+    if (!sess) {
+      return NextResponse.json({ error: "Research session not found." }, { status: 404, headers });
+    }
+    const history = await loadResearchHistory(db, sess.id, sess.turn_count).catch(() => null);
+    if (!history) {
+      return NextResponse.json({ error: "Research history is temporarily unavailable." }, { status: 503, headers });
+    }
+    if (history.containsRemovedSources) {
+      return NextResponse.json(
+        { error: "Sources in this conversation were removed. Start new research before drafting." },
+        { status: 409, headers }
+      );
+    }
+    if (sess.latest_summary) researchSummary = String(sess.latest_summary);
+    if (sess.business_context) {
       businessContext = {
         ...(sess.business_context as UserBusinessContext),
         ...businessContext,
       };
     }
     const map = new Map<string, RelevanceEvaluatedPost>();
-    for (const t of turns ?? []) {
+    for (const t of history.turns.slice(-3)) {
       for (const s of (t.verified_sources as RelevanceEvaluatedPost[] | null) ?? []) {
         map.set(s.externalId, s);
       }
     }
-    verifiedSources = Array.from(map.values());
+    const citedSources = Array.from(map.values()).filter(isCitedResearchSource);
+    try {
+      verifiedSources = await filterActiveResearchSources(db, citedSources);
+    } catch {
+      return NextResponse.json({ error: "Unable to check research sources." }, { status: 503, headers });
+    }
+  }
+  if (verifiedSources.length === 0) {
+    return NextResponse.json(
+      { error: "Run research with cited sources before drafting." }, { status: 422, headers }
+    );
+  }
+
+  const limit = user?.role === "admin" ? 500 : user?.daily_ai_quota ?? 20;
+  const quota = isAuthorizedSystemCheck
+    ? { allowed: true }
+    : await checkAndConsumeQuota({
+        subjectKey: user ? `user:${user.id}` : buildPublicSubjectKey(request),
+        quotaType: "ai_research",
+        limit,
+        requireDatabase: true,
+      }).catch(() => null);
+  if (!quota) {
+    return NextResponse.json({ error: "Drafting is temporarily unavailable." }, { status: 503, headers });
+  }
+  if (!quota.allowed) {
+    return NextResponse.json({ error: "Daily generation allowance reached." }, { status: 429, headers });
   }
 
   try {
@@ -121,11 +161,12 @@ export async function POST(request: Request) {
     return NextResponse.json({
       ok: true,
       ...out,
-    });
-  } catch (err) {
+    }, { headers });
+  } catch {
+    console.error("[research] Draft generation failed");
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Original content generation failed." },
-      { status: 502 }
+      { error: "Drafting is temporarily unavailable. Try again shortly." },
+      { status: 502, headers }
     );
   }
 }

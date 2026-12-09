@@ -89,10 +89,10 @@ export function hashNormalizedQuery(query: string): string {
 }
 
 /**
- * Schedules demand-prioritized discovery + metric refresh jobs governed dynamically
+ * Schedules public-topic discovery and metric refresh jobs governed dynamically
  * by the owner's `/admin` Intelligence & Collection Controls (`intelligence_policy`):
  * - Honors `discoveryIntervalHours` (skips at $0 cost between configured windows unless forced)
- * - Prioritizes `user_search_gap` topics driven by real user research demand first
+ * - Reserves one exploration slot when the discovery budget allows it
  * - Skips queries still within active `query_dedupe_ledger` cooldown
  * - Honors `maxJobsPerCron`, `maxResultsPerSearch`, `freshRefreshMinutes`, and `maxFreshPostsPerRefresh`
  */
@@ -139,20 +139,11 @@ export async function scheduleAutonomousDiscoveryCycle(options?: {
   const maxJobs = policy.maxJobsPerCron;
   const maxResultsPerSearch = policy.maxResultsPerSearch;
 
-  // 1. Prioritize demand-driven queries (`user_search_gap`), then highest-yield core queries, then exploration slots
-  const [{ data: demandQueries }, { data: exploitQueries }, { data: exploreQueries }, { data: activeCooldowns }] =
+  const [{ data: exploitQueries }, { data: exploreQueries }, { data: activeCooldowns }] =
     await Promise.all([
       db
         .from("discovery_queries")
-        .select("id, topic_id, query_text, last_cursor, newest_external_id, query_variant_type")
-        .eq("status", "active")
-        .eq("query_variant_type", "user_search_gap")
-        .lte("next_run_at", nowIso)
-        .order("last_run_at", { ascending: true, nullsFirst: true })
-        .limit(maxJobs),
-      db
-        .from("discovery_queries")
-        .select("id, topic_id, query_text, last_cursor, newest_external_id, query_variant_type")
+        .select("id, topic_id, query_text, newest_external_id")
         .eq("status", "active")
         .eq("is_exploration_slot", false)
         .neq("query_variant_type", "user_search_gap")
@@ -162,9 +153,10 @@ export async function scheduleAutonomousDiscoveryCycle(options?: {
         .limit(maxJobs * 2),
       db
         .from("discovery_queries")
-        .select("id, topic_id, query_text, last_cursor, newest_external_id, query_variant_type")
+        .select("id, topic_id, query_text, newest_external_id")
         .eq("status", "active")
         .eq("is_exploration_slot", true)
+        .neq("query_variant_type", "user_search_gap")
         .lte("next_run_at", nowIso)
         .order("last_run_at", { ascending: true, nullsFirst: true })
         .limit(Math.max(1, maxJobs)),
@@ -175,9 +167,12 @@ export async function scheduleAutonomousDiscoveryCycle(options?: {
     ]);
 
   const cooldownHashes = new Set((activeCooldowns ?? []).map((r) => String(r.query_hash)));
+  const exploration = maxJobs > 1
+    ? (exploreQueries ?? []).find((query) => !cooldownHashes.has(hashNormalizedQuery(String(query.query_text))))
+    : undefined;
 
   const candidatePool = [
-    ...(demandQueries ?? []),
+    ...(exploration ? [exploration] : []),
     ...(exploitQueries ?? []),
     ...(exploreQueries ?? []),
   ];
@@ -212,7 +207,7 @@ export async function scheduleAutonomousDiscoveryCycle(options?: {
     const { error } = await db.from("jobs").insert({
       job_type: "discovery_search",
       dedupe_key: dedupeKey,
-      priority: dq.query_variant_type === "user_search_gap" ? 75 : 60,
+      priority: 60,
       payload: {
         discovery_query_id: dq.id,
         topic_id: dq.topic_id,

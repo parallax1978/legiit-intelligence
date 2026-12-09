@@ -24,34 +24,31 @@ export async function POST(request: Request) {
     const db = createServiceRoleClient();
     if (!db) return NextResponse.json({ error: "Database unavailable." }, { status: 503 });
 
-    const { data: accounts } = await db
-      .from("connected_accounts")
-      .select("id")
-      .eq("user_id", user.id);
-
-    await db.from("deletion_requests").insert({
-      request_type: "user_account_deletion",
-      target_user_id: user.id,
-      reason: "User self-service account deletion",
-      status: "completed",
-      completed_at: new Date().toISOString(),
-      evidence: { tracked_handles_purged: accounts?.length ?? 0 },
-    });
-
-    await db.from("audit_events").insert({
-      actor_type: "user",
-      action: "user_account_deleted",
-      target_type: "user",
-      target_id: user.id,
-    });
-
-    // Cascade deletes user_profiles, connected_accounts, private_account_metrics, saved_searches, bookmarks, watchlists, api_tokens
-    const { error: deleteErr } = await db.auth.admin.deleteUser(user.id);
-    if (deleteErr) {
+    const { error: deleteError } = await db.auth.admin.deleteUser(user.id);
+    if (deleteError) {
       return NextResponse.json(
-        { error: "Unable to complete Auth user deletion." },
-        { status: 500 }
+        { error: "Unable to delete your account. Please try again." },
+        { status: 500 },
       );
+    }
+
+    const records = await Promise.all([
+      db.from("deletion_requests").insert({
+        request_type: "user_account_deletion",
+        target_user_id: user.id,
+        reason: "User self-service account deletion",
+        status: "completed",
+        completed_at: new Date().toISOString(),
+      }),
+      db.from("audit_events").insert({
+        actor_type: "user",
+        action: "user_account_deleted",
+        target_type: "user",
+        target_id: user.id,
+      }),
+    ]);
+    if (records.some(({ error }) => error)) {
+      console.error("Could not record a completed user account deletion.");
     }
 
     return NextResponse.json({ deleted: true });

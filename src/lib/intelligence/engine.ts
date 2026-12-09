@@ -9,16 +9,33 @@ import {
   recordProviderUsage,
 } from "@/lib/ingestion/pipeline";
 import type { NormalizedPost, NormalizedProfile } from "@/lib/providers/types";
+import { ProviderError } from "@/lib/providers/types";
 import { callGrokStructuredJson, sanitizeUntrustedBlock } from "@/lib/intelligence/grok-json";
 import { generateOriginalContentFromResearch } from "@/lib/intelligence/content-generator";
 import {
   computeSemanticCacheKey,
-  deterministicPreFilterCandidates,
   isCandidateFresh,
+  deterministicPreFilterCandidates,
   resolveCacheTtlHours,
 } from "@/lib/intelligence/cache-utils";
-import { hashNormalizedQuery, normalizeQueryForDedupe } from "@/lib/discovery/scheduler";
+import { normalizeQueryForDedupe } from "@/lib/discovery/scheduler";
+import { claimLiveSearchQuery, completeLiveSearchQuery } from "@/lib/discovery/query-claim";
+import {
+  groundCitedFindings,
+  hasEnoughEvidence,
+  isCitedResearchSource,
+  isWithinResearchWindow,
+  researchWindowHours,
+  summarizeObservedMetrics,
+} from "@/lib/intelligence/evidence";
 import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
+import { loadResearchHistory } from "@/lib/intelligence/research-history";
+import {
+  filterActiveResearchSources,
+  ResearchSessionError,
+  researchOwnerFilter,
+  type ResearchViewer,
+} from "@/lib/intelligence/session-access";
 import type {
   AdaptiveIntelligenceReport,
   CandidateSourcePost,
@@ -333,8 +350,6 @@ const ContentOpportunityItemSchema = z
   .refine((d) => d.proposedTopic.length > 0);
 
 const REPORT_KEY_ALIASES: Record<string, string> = {
-  executive_summary: "executiveSummary",
-  fact_vs_ai_notice: "factVsAiNotice",
   key_discoveries: "keyDiscoveries",
   emerging_topics: "emergingTopics",
   recurring_narratives: "recurringNarratives",
@@ -344,7 +359,6 @@ const REPORT_KEY_ALIASES: Record<string, string> = {
   frequent_questions: "frequentQuestions",
   successful_formats: "successfulFormats",
   notable_creators: "notableCreators",
-  performance_evidence: "performanceEvidence",
   content_opportunities: "contentOpportunities",
   follow_up_suggestions: "followUpSuggestions",
   future_research_leads: "futureResearchLeads",
@@ -377,12 +391,6 @@ const ReportSchema = z.preprocess(
     return obj;
   },
   z.object({
-    headline: zStr(180, "Live X Intelligence Report"),
-    executiveSummary: zStr(1600, "Intelligence summary synthesized from verified public X posts."),
-    factVsAiNotice: zStr(
-      500,
-      "Observed facts, quotes, and numerical metrics come directly from verified public X posts retrieved via xAI Grok x_search. Qualitative explanations, patterns, and recommendations are AI assessments."
-    ),
     keyDiscoveries: resilientArray(KeyDiscoveryItemSchema, 6),
     emergingTopics: resilientArray(EmergingTopicItemSchema, 5),
     recurringNarratives: resilientArray(RecurringNarrativeItemSchema, 5),
@@ -392,34 +400,14 @@ const ReportSchema = z.preprocess(
     frequentQuestions: resilientArray(FrequentQuestionItemSchema, 5),
     successfulFormats: resilientArray(SuccessfulFormatItemSchema, 5),
     notableCreators: resilientArray(NotableCreatorItemSchema, 8),
-    performanceEvidence: z.unknown().transform((v) => {
-      if (!v || typeof v !== "object") return undefined;
-      const obj = v as Record<string, unknown>;
-      return {
-        observedHighlights: coerceStrList(obj.observedHighlights, 5, 260, false),
-        unavailableMetricsNote: coerceStr(
-          obj.unavailableMetricsNote,
-          260,
-          "Unobserved numerical metrics remain Unavailable."
-        ),
-        whyContentPerformedAiAssessment: coerceStr(obj.whyContentPerformedAiAssessment, 500, ""),
-      };
-    }),
     contentOpportunities: resilientArray(ContentOpportunityItemSchema, 6),
     followUpSuggestions: z.unknown().transform((v) => coerceStrList(v, 4, 160, false)),
     futureResearchLeads: z.unknown().transform((v) => coerceStrList(v, 4, 140, false)),
   })
 );
 
-function buildShareSlug(title: string): string {
-  const base = title
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
-    .trim()
-    .replace(/\s+/g, "-")
-    .slice(0, 42);
-  const rand = crypto.randomBytes(3).toString("hex");
-  return `${base || "research"}-${rand}`;
+function buildResearchSlug(): string {
+  return crypto.randomBytes(16).toString("hex");
 }
 
 function numOrNull(v: unknown): number | null {
@@ -438,37 +426,37 @@ interface PriorTurnContext {
   verifiedSources: RelevanceEvaluatedPost[];
 }
 
-async function loadSessionHistory(sessionId: string): Promise<{
+async function loadSessionHistory(sessionId: string, viewer: ResearchViewer): Promise<{
   session: {
     id: string;
+    user_id: string | null;
+    guest_owner_hash: string | null;
     share_slug: string;
-    title: string;
     business_context: UserBusinessContext;
     turn_count: number;
-  } | null;
+  };
   priorTurns: PriorTurnContext[];
 }> {
   const db = createServiceRoleClient();
-  if (!db) return { session: null, priorTurns: [] };
+  if (!db) throw new ResearchSessionError("Research history is temporarily unavailable.", 503);
+  const owner = researchOwnerFilter(viewer);
+  if (!owner) throw new ResearchSessionError("Research session not found.", 404);
+  const { data: sess, error } = await db
+    .from("research_sessions")
+    .select("id, user_id, guest_owner_hash, share_slug, business_context, turn_count")
+    .eq("id", sessionId)
+    .or(owner)
+    .maybeSingle();
+  if (error) throw new ResearchSessionError("Research history is temporarily unavailable.", 503);
+  if (!sess) throw new ResearchSessionError("Research session not found.", 404);
 
-  const [{ data: sess }, { data: turns }] = await Promise.all([
-    db
-      .from("research_sessions")
-      .select("id, share_slug, title, business_context, turn_count")
-      .eq("id", sessionId)
-      .maybeSingle(),
-    db
-      .from("research_turns")
-      .select("turn_index, user_prompt, report, verified_sources")
-      .eq("session_id", sessionId)
-      .order("turn_index", { ascending: false })
-      .limit(3),
-  ]);
+  const history = await loadResearchHistory(db, sess.id, sess.turn_count);
+  if (history.containsRemovedSources) {
+    throw new ResearchSessionError("Sources in this conversation were removed. Start new research to continue.", 409);
+  }
 
-  if (!sess) return { session: null, priorTurns: [] };
-
-  const priorTurns: PriorTurnContext[] = [...(turns ?? [])]
-    .reverse()
+  const priorTurns: PriorTurnContext[] = history.turns
+    .slice(-3)
     .map((t) => {
       const rep = (t.report ?? {}) as Partial<AdaptiveIntelligenceReport>;
       return {
@@ -487,8 +475,9 @@ async function loadSessionHistory(sessionId: string): Promise<{
   return {
     session: {
       id: String(sess.id),
+      user_id: sess.user_id,
+      guest_owner_hash: sess.guest_owner_hash,
       share_slug: String(sess.share_slug),
-      title: String(sess.title),
       business_context: (sess.business_context ?? {}) as UserBusinessContext,
       turn_count: Number(sess.turn_count ?? 0),
     },
@@ -496,8 +485,17 @@ async function loadSessionHistory(sessionId: string): Promise<{
   };
 }
 
+function assertResearchSaved(error: { code?: string } | null) {
+  if (!error) return;
+  if (error.code === "40001") {
+    throw new ResearchSessionError("This session changed. Reopen it before sending another question.", 409);
+  }
+  throw new ResearchSessionError("We couldn't save this research. Please try again.", 503);
+}
+
 async function fetchExistingDatabaseCandidates(
-  keywords: string[]
+  keywords: string[],
+  windowStart: string
 ): Promise<CandidateSourcePost[]> {
   const db = createServiceRoleClient();
   if (!db || keywords.length === 0) return [];
@@ -513,7 +511,7 @@ async function fetchExistingDatabaseCandidates(
       .from("posts")
       .select(
         `
-        external_id, text, content_format, post_type, published_at, canonical_url,
+        external_id, text, content_format, post_type, published_at, canonical_url, provenance,
         latest_impressions, latest_likes, latest_replies, latest_reposts, latest_quotes,
         latest_bookmarks, latest_engagement,
         profiles!inner (username, display_name, bio, followers_count, is_protected, deletion_state),
@@ -524,6 +522,8 @@ async function fetchExistingDatabaseCandidates(
       .eq("language", "en")
       .eq("profiles.deletion_state", "active")
       .eq("profiles.is_protected", false)
+      .gte("published_at", windowStart)
+      .not("provenance->>citationUrl", "is", null)
       .textSearch("search_vector", term, { type: "websearch", config: "english" })
       .order("published_at", { ascending: false })
       .limit(12);
@@ -544,6 +544,7 @@ async function fetchExistingDatabaseCandidates(
         text: String(row.text),
         publishedAt: String(row.published_at),
         canonicalUrl: String(row.canonical_url),
+        citationUrl: typeof row.provenance?.citationUrl === "string" ? row.provenance.citationUrl : undefined,
         contentFormat: String(row.content_format),
         postType: String(row.post_type),
         impressions: numOrNull(row.latest_impressions),
@@ -560,7 +561,7 @@ async function fetchExistingDatabaseCandidates(
     }
   }
 
-  return Array.from(seen.values()).slice(0, 15);
+  return Array.from(seen.values()).filter(isCitedResearchSource).slice(0, 15);
 }
 
 function normalizedPostToCandidate(
@@ -586,6 +587,7 @@ function normalizedPostToCandidate(
     text: post.text,
     publishedAt: post.publishedAt,
     canonicalUrl: post.canonicalUrl,
+    citationUrl: post.provenance.citationUrl,
     contentFormat: post.contentFormat,
     postType: post.postType,
     impressions: post.metrics.impressions,
@@ -613,6 +615,7 @@ async function evaluateSemanticRelevance(params: {
   userId?: string | null;
   sessionId?: string | null;
   agentType?: string | null;
+  jobId?: string | null;
 }): Promise<{
   accepted: RelevanceEvaluatedPost[];
   rejected: RelevanceEvaluatedPost[];
@@ -649,6 +652,8 @@ async function evaluateSemanticRelevance(params: {
     userId: params.userId,
     sessionId: params.sessionId,
     agentType: params.agentType,
+    jobId: params.jobId,
+    timeoutMs: 10_000,
     schema: RelevanceBatchSchema,
     temperature: 0.05,
     maxTokens: 2200,
@@ -705,6 +710,44 @@ ${candidateBlocks}`,
     refinedQuery: evalRes.data.refinedQuery,
     costUsd: evalRes.costUsd,
   };
+}
+
+export async function filterRelevantDiscoveryPosts(params: {
+  query: string;
+  posts: NormalizedPost[];
+  profiles: NormalizedProfile[];
+  jobId?: string | null;
+}): Promise<NormalizedPost[]> {
+  const profileMap = new Map(params.profiles.map((profile) => [profile.externalId, profile]));
+  const candidates = params.posts
+    .map((post) => normalizedPostToCandidate(post, profileMap, params.query))
+    .filter(isCitedResearchSource);
+  const { kept } = deterministicPreFilterCandidates(candidates);
+  const result = await evaluateSemanticRelevance({
+    userPrompt: `Find relevant, substantive public posts about ${params.query}.`,
+    plan: {
+      objectiveType: "general_intelligence",
+      coreSubject: params.query,
+      subtopics: [],
+      entities: [],
+      strictInclusionCriteria: "Substantively address the discovery query in the post text.",
+      explicitExclusionCriteria: "Exclude spam, tangential references, reposts without analysis and unsupported claims of momentum.",
+      initialQueries: [params.query],
+      dbSearchKeywords: [],
+      targetSections: [],
+      needsFreshLiveSearch: true,
+      preferUnknownCreators: false,
+      requestedOriginalContentCount: 0,
+      requestedTargetPlatform: null,
+      strategySummary: "Check relevance to the discovery topic before saving a source.",
+    },
+    candidates: kept,
+    roundNumber: 1,
+    jobId: params.jobId,
+    agentType: "background_discovery",
+  });
+  const acceptedIds = new Set(result.accepted.map((post) => post.externalId));
+  return params.posts.filter((post) => acceptedIds.has(post.externalId));
 }
 
 function rankRelevantSources(
@@ -781,6 +824,7 @@ export async function runAutonomousIntelligenceResearch(params: {
   prompt: string;
   sessionId?: string | null;
   userId?: string | null;
+  guestOwnerHash?: string | null;
   businessContext?: UserBusinessContext | null;
   forceLiveSearch?: boolean;
   bypassCache?: boolean;
@@ -794,26 +838,35 @@ export async function runAutonomousIntelligenceResearch(params: {
   let totalCostUsd = 0;
   let modelUsed = "grok-4.20-0309-non-reasoning";
   const db = createServiceRoleClient();
-  const policy = await getIntelligencePolicy();
+  const viewer = { userId: params.userId ?? null, guestOwnerHash: params.guestOwnerHash ?? null };
 
   // Load conversational context if continuing a session (compact rolling 3-turn window)
   const history = params.sessionId
-    ? await loadSessionHistory(params.sessionId)
+    ? await loadSessionHistory(params.sessionId, viewer)
     : { session: null, priorTurns: [] };
+  const policy = await getIntelligencePolicy();
+  const sessionOwner = history.session
+    ? { user_id: history.session.user_id, guest_owner_hash: history.session.guest_owner_hash }
+    : { user_id: viewer.userId, guest_owner_hash: viewer.userId ? null : viewer.guestOwnerHash };
 
   const effectiveBusinessContext: UserBusinessContext = {
     ...(history.session?.business_context ?? {}),
     ...(params.businessContext ?? {}),
   };
 
-  const { cacheKey, normalizedPrompt, businessContextHash } = computeSemanticCacheKey(
+  const { cacheKey: promptCacheKey, normalizedPrompt, businessContextHash } = computeSemanticCacheKey(
     cleanPrompt,
     effectiveBusinessContext
   );
+  const ownerKey = sessionOwner.user_id ?? sessionOwner.guest_owner_hash;
+  const cacheKey = ownerKey
+    ? `private-v1:${crypto.createHash("sha256").update(`${ownerKey}:${promptCacheKey}`).digest("hex")}`
+    : null;
 
-  // LAYER 1: Shared Semantic Research Cache for fresh non-follow-up queries ($0.00 API cost on hit)
+  // Reuse a full report only within the same owner account or guest browser.
   if (
     db &&
+    cacheKey &&
     policy.semanticCacheTtlHours > 0 &&
     !history.session &&
     !params.forceLiveSearch &&
@@ -838,7 +891,7 @@ export async function runAutonomousIntelligenceResearch(params: {
           .eq("id", cacheEntry.turn_id)
           .maybeSingle();
 
-        if (cachedTurn?.report) {
+        if (cachedTurn && (cachedTurn.report as AdaptiveIntelligenceReport | null)?.evidenceStatus === "grounded") {
           const cachedReport = cachedTurn.report as AdaptiveIntelligenceReport;
           const cachedSources = Array.isArray(cachedTurn.verified_sources)
             ? (cachedTurn.verified_sources as RelevanceEvaluatedPost[])
@@ -850,14 +903,59 @@ export async function runAutonomousIntelligenceResearch(params: {
           const cachedRounds = Array.isArray(cachedTurn.search_rounds)
             ? (cachedTurn.search_rounds as SearchRoundLog[])
             : [];
+          if (cachedSources.length < 3 || !cachedSources.every((source) =>
+            isCitedResearchSource(source) && isCandidateFresh(source.publishedAt, policy.dbFreshnessHours)
+          )) {
+            throw new Error("Cached evidence is incomplete or stale.");
+          }
+          const activeSources = await filterActiveResearchSources(db, cachedSources);
+          if (activeSources.length !== cachedSources.length) {
+            throw new Error("Cached evidence is no longer available.");
+          }
 
-          // Clone into an isolated session for this user so subsequent follow-ups never collide across users
+          // Give the new conversation its own turn history.
           const newSessionId = crypto.randomUUID();
-          const newShareSlug = buildShareSlug(cachedReport.headline || cleanPrompt);
+          const newShareSlug = buildResearchSlug();
           const newTurnId = crypto.randomUUID();
           const durationMs = Date.now() - startedAt;
 
-          await Promise.all([
+          const { error: saveError } = await db.rpc("save_research_turn", {
+            p_session: {
+              id: newSessionId,
+              ...sessionOwner,
+              share_slug: newShareSlug,
+              title: cachedReport.headline,
+              initial_objective: cleanPrompt,
+              business_context: effectiveBusinessContext,
+              total_verified_sources: cachedSources.length,
+              latest_summary: cachedReport.executiveSummary,
+              updated_at: nowIso,
+            },
+            p_turn: {
+              id: newTurnId,
+              session_id: newSessionId,
+              turn_index: 1,
+              user_prompt: cleanPrompt,
+              intent_plan: cachedPlan,
+              search_rounds: cachedRounds,
+              report: cachedReport,
+              verified_sources: cachedSources,
+              content_opportunities: cachedTurn.content_opportunities ?? [],
+              generated_content: cachedTurn.generated_content ?? [],
+              discovered_creators: cachedCreators,
+              reused_db_count: cachedSources.length,
+              live_fetched_count: 0,
+              rejected_irrelevant_count: Number(cachedTurn.rejected_irrelevant_count ?? 0),
+              refined_search_performed: Boolean(cachedTurn.refined_search_performed),
+              model_used: String(cachedTurn.model_used || modelUsed),
+              xai_cost_usd: 0,
+              duration_ms: durationMs,
+              created_at: nowIso,
+            },
+          });
+          assertResearchSaved(saveError);
+
+          await Promise.allSettled([
             db
               .from("research_semantic_cache")
               .update({
@@ -865,18 +963,6 @@ export async function runAutonomousIntelligenceResearch(params: {
                 last_hit_at: nowIso,
               })
               .eq("id", cacheEntry.id),
-            db.from("research_sessions").insert({
-              id: newSessionId,
-              user_id: params.userId ?? null,
-              share_slug: newShareSlug,
-              title: cachedReport.headline,
-              initial_objective: cleanPrompt,
-              business_context: effectiveBusinessContext,
-              is_public: true,
-              turn_count: 1,
-              total_verified_sources: cachedSources.length,
-              latest_summary: cachedReport.executiveSummary,
-            }),
             db.from("provider_usage").insert({
               provider: "xai_grok",
               model_name: String(cachedTurn.model_used || modelUsed),
@@ -901,27 +987,6 @@ export async function runAutonomousIntelligenceResearch(params: {
             }),
           ]);
 
-          await db.from("research_turns").insert({
-            id: newTurnId,
-            session_id: newSessionId,
-            turn_index: 1,
-            user_prompt: cleanPrompt,
-            intent_plan: cachedPlan,
-            search_rounds: cachedRounds,
-            report: cachedReport,
-            verified_sources: cachedSources,
-            content_opportunities: cachedTurn.content_opportunities ?? [],
-            generated_content: cachedTurn.generated_content ?? [],
-            discovered_creators: cachedCreators,
-            reused_db_count: cachedSources.length,
-            live_fetched_count: 0,
-            rejected_irrelevant_count: Number(cachedTurn.rejected_irrelevant_count ?? 0),
-            refined_search_performed: Boolean(cachedTurn.refined_search_performed),
-            model_used: String(cachedTurn.model_used || modelUsed),
-            xai_cost_usd: 0,
-            duration_ms: durationMs,
-          });
-
           return {
             sessionId: newSessionId,
             shareSlug: newShareSlug,
@@ -945,7 +1010,8 @@ export async function runAutonomousIntelligenceResearch(params: {
           };
         }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ResearchSessionError) throw error;
       // Cache lookup failures must never block live research
     }
   }
@@ -980,7 +1046,7 @@ Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specifi
     sessionId: history.session?.id ?? null,
     agentType: effectiveAgentType,
     cacheKey:
-      !history.session && !params.initialQueryOverride
+      cacheKey && !history.session && !params.initialQueryOverride
         ? {
             contentHash: cacheKey,
             promptVersion: "intent-plan-v6",
@@ -990,6 +1056,7 @@ Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specifi
     schema: IntentPlanSchema,
     temperature: 0.15,
     maxTokens: 1100,
+    timeoutMs: 8_000,
     systemPrompt: `You are the Autonomous Research Planner for Legiit Intelligence. Today's date is ${todayIsoDate}.
 Analyze the user's natural-language question, conversation history, and business context to produce a surgical research strategy for current English X content via Grok x_search.
 RULES:
@@ -1017,11 +1084,21 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
     needsFreshLiveSearch: params.forceLiveSearch ? true : planRes.data.needsFreshLiveSearch,
   };
 
-  // Gather prior session verified sources (for continuity across multi-turn conversations)
+  const requestedWindowHours = researchWindowHours(cleanPrompt);
+  const windowStart = new Date(startedAt - requestedWindowHours * 3_600_000).toISOString();
+
+  // Prior sources must still be present and active before reuse.
   const priorSourcesMap = new Map<string, RelevanceEvaluatedPost>();
-  for (const t of history.priorTurns) {
-    for (const s of t.verifiedSources) {
-      priorSourcesMap.set(s.externalId, s);
+  const priorSources = history.priorTurns.flatMap((turn) => turn.verifiedSources).filter(isCitedResearchSource);
+  if (db && priorSources.length > 0) {
+    const { data: activePosts } = await db
+      .from("posts")
+      .select("external_id")
+      .eq("deletion_state", "active")
+      .in("external_id", [...new Set(priorSources.map((source) => source.externalId))]);
+    const activeIds = new Set((activePosts ?? []).map((post) => String(post.external_id)));
+    for (const source of priorSources) {
+      if (activeIds.has(source.externalId)) priorSourcesMap.set(source.externalId, source);
     }
   }
 
@@ -1029,14 +1106,15 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   const rawDbCandidates = params.initialQueryOverride
     ? []
     : await fetchExistingDatabaseCandidates(
-        plan.dbSearchKeywords.length > 0 ? plan.dbSearchKeywords : [plan.coreSubject]
+        plan.dbSearchKeywords.length > 0 ? plan.dbSearchKeywords : [plan.coreSubject],
+        windowStart
       );
   const preFilteredDb = deterministicPreFilterCandidates(rawDbCandidates);
   const dbCandidates = preFilteredDb.kept;
 
   const searchRounds: SearchRoundLog[] = [];
-  const allLivePostsToPersist: NormalizedPost[] = [];
-  const allLiveProfilesToPersist: NormalizedProfile[] = [];
+  const livePostsById = new Map<string, NormalizedPost>();
+  const liveProfilesById = new Map<string, NormalizedProfile>();
   const candidateMap = new Map<string, CandidateSourcePost>();
   const alreadyEvaluatedIds = new Set<string>();
   const liveUsageRowIds: string[] = [];
@@ -1046,6 +1124,9 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   }
 
   let liveFetchedCount = 0;
+  let liveSearchAttempts = 0;
+  let liveSearchFailures = 0;
+  let retrievalUnavailable = false;
   let acceptedSources: RelevanceEvaluatedPost[] = [];
   let rejectedIrrelevantCount = preFilteredDb.droppedNoiseCount;
   let refinedSearchPerformed = false;
@@ -1053,7 +1134,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   // LAYER 2: Database-First Sufficiency Gate — controlled dynamically by owner's /admin settings
   const freshnessWindowHours = policy.dbFreshnessHours;
   const freshDbCandidates = dbCandidates.filter((c) =>
-    isCandidateFresh(c.publishedAt, freshnessWindowHours)
+    isWithinResearchWindow(c.publishedAt, Math.min(freshnessWindowHours, requestedWindowHours))
   );
   let dbShortCircuited = false;
 
@@ -1090,99 +1171,110 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
     }
   }
 
-  // LAYER 3 & 4: Query Dedupe Ledger + Configurable Depth Live Grok x_search + Strict Relevance Gate
+  // Run a bounded live search and use the ledger to avoid parallel duplicate requests.
   if ((plan.needsFreshLiveSearch || priorSourcesMap.size === 0) && !dbShortCircuited) {
-    let collectionAllowed = true;
-    try {
-      await assertCollectionAllowed();
-    } catch {
-      collectionAllowed = false;
-    }
+    const collectionAllowed = await assertCollectionAllowed().then(() => true, () => false);
+    retrievalUnavailable = !collectionAllowed;
+    const provider = collectionAllowed ? getSocialDataProvider("x") : null;
 
-    if (collectionAllowed) {
-      const provider = getSocialDataProvider("x");
-
-      // Check query_dedupe_ledger to avoid re-running identical live X searches within configured cooldown
+    if (provider && db) {
       const executeDedupedLiveSearch = async (
         queryText: string,
         purpose: "initial" | "refinement",
-        round: number,
-        allowCooldownBypass: boolean
-      ): Promise<{
-        fetchedCount: number;
-        newCandidates: CandidateSourcePost[];
-        costUsd: number;
-        skippedByCooldown: boolean;
-      }> => {
-        const cleanSearchQuery = sanitizeXSearchQuery(queryText) || queryText.trim();
-        const normalizedQ = normalizeQueryForDedupe(cleanSearchQuery);
-        const queryHash = hashNormalizedQuery(cleanSearchQuery);
-
-        if (db && !allowCooldownBypass) {
-          const { data: ledgerRow } = await db
-            .from("query_dedupe_ledger")
-            .select("cooldown_until")
-            .eq("query_hash", queryHash)
-            .maybeSingle();
-
-          if (ledgerRow && new Date(String(ledgerRow.cooldown_until)).getTime() > Date.now()) {
-            return { fetchedCount: 0, newCandidates: [], costUsd: 0, skippedByCooldown: true };
-          }
+        round: number
+      ): Promise<{ newCandidates: CandidateSourcePost[]; skippedByCooldown: boolean }> => {
+        const cleanSearchQuery = sanitizeXSearchQuery(queryText);
+        const remainingMs = 30_000 - (Date.now() - startedAt);
+        if (!cleanSearchQuery || liveSearchAttempts >= 3 || remainingMs < 6_000) {
+          return { newCandidates: [], skippedByCooldown: false };
         }
 
-        const remainingForRound2 = Math.max(20_000, Math.min(28_000, 44_000 - (Date.now() - startedAt)));
+        // Count parallel slots before any await so retries and refinements share the same bound.
+        liveSearchAttempts += 1;
+        const queryKey = requestedWindowHours === 168
+          ? cleanSearchQuery
+          : `${cleanSearchQuery} time window ${requestedWindowHours} hours`;
+        const claim = params.forceLiveSearch || params.initialQueryOverride
+          ? null
+          : await claimLiveSearchQuery(db, queryKey);
+        if (!claim && !params.forceLiveSearch && !params.initialQueryOverride) {
+          searchRounds.push({
+            round, query: queryText, purpose, fetchedCount: 0, acceptedCount: 0,
+            rejectedCount: 0, costUsd: 0, outcome: "deduplicated",
+          });
+          return { newCandidates: [], skippedByCooldown: true };
+        }
+
+        const searchStartedAt = Date.now();
         const res = await provider.searchPosts(cleanSearchQuery, {
+          startTime: windowStart,
           maxResults: round === 2 ? Math.min(policy.maxResultsPerSearch, 8) : policy.maxResultsPerSearch,
           maxTurns: policy.maxSearchTurns,
-          timeoutMs: round === 1 ? 26_000 : remainingForRound2,
+          timeoutMs: Math.min(19_000, remainingMs),
+        }).catch(async (error: unknown) => {
+          liveSearchFailures += 1;
+          searchRounds.push({
+            round, query: queryText, purpose, fetchedCount: 0, acceptedCount: 0,
+            rejectedCount: 0, costUsd: 0, outcome: "failed",
+          });
+          await recordProviderUsage({
+            provider: "xai_grok",
+            endpoint: "/v1/responses#x_search",
+            operation: "xai_search_posts_failed",
+            requestCount: 1,
+            recordsReturned: 0,
+            httpStatus: error instanceof ProviderError ? error.status : 0,
+            latencyMs: Date.now() - searchStartedAt,
+            estimatedCostUsd: 0,
+            rateLimit: { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
+          }, {
+            userId: params.userId,
+            sessionId: history.session?.id ?? null,
+            agentType: effectiveAgentType,
+          });
+          return null;
         });
+        if (!res) return { newCandidates: [], skippedByCooldown: false };
+
+        totalCostUsd += res.usage.estimatedCostUsd;
+        liveFetchedCount += res.posts.length;
         const usageId = await recordProviderUsage(res.usage, {
-          uniqueRecordsIngested: 0,
           userId: params.userId,
           sessionId: history.session?.id ?? null,
           agentType: effectiveAgentType,
         });
         if (usageId) liveUsageRowIds.push(usageId);
 
-        totalCostUsd += res.usage.estimatedCostUsd;
-        liveFetchedCount += res.posts.length;
+        if (claim) {
+          await completeLiveSearchQuery(db, claim, {
+            postsFetched: res.posts.length,
+            uniqueIngested: 0,
+            costUsd: res.usage.estimatedCostUsd,
+            cooldownHours: res.posts.length ? policy.discoveryCooldownHours : Math.max(policy.discoveryCooldownHours * 2, 12),
+          });
+        }
 
-        const profMap = new Map(res.profiles.map((p) => [p.externalId, p]));
-        for (const p of res.profiles) allLiveProfilesToPersist.push(p);
-
-        const rawNewCandidates: CandidateSourcePost[] = [];
-        for (const post of res.posts) {
-          allLivePostsToPersist.push(post);
-          if (!candidateMap.has(post.externalId)) {
-            const cand = normalizedPostToCandidate(post, profMap, queryText);
-            candidateMap.set(post.externalId, cand);
-            rawNewCandidates.push(cand);
+        const profileMap = new Map(res.profiles.map((profile) => [profile.externalId, profile]));
+        const rawCandidates = res.posts.flatMap((post) => {
+          if (candidateMap.has(post.externalId) || !isWithinResearchWindow(post.publishedAt, requestedWindowHours)) {
+            return [];
+          }
+          const candidate = normalizedPostToCandidate(post, profileMap, queryText);
+          return isCitedResearchSource(candidate) ? [candidate] : [];
+        });
+        const { kept, droppedNoiseCount } = deterministicPreFilterCandidates(rawCandidates);
+        const newCandidates = kept.filter((candidate) => !candidateMap.has(candidate.externalId));
+        const postsById = new Map(res.posts.map((post) => [post.externalId, post]));
+        for (const candidate of newCandidates) {
+          const post = postsById.get(candidate.externalId)!;
+          const profile = profileMap.get(post.authorExternalId);
+          candidateMap.set(candidate.externalId, candidate);
+          livePostsById.set(candidate.externalId, post);
+          if (profile && !liveProfilesById.has(profile.externalId)) {
+            liveProfilesById.set(profile.externalId, profile);
           }
         }
-
-        // Zero-AI deterministic pre-filter on freshly fetched posts before spending relevance-gate tokens
-        const preFiltered = deterministicPreFilterCandidates(rawNewCandidates);
-        rejectedIrrelevantCount += preFiltered.droppedNoiseCount;
-
-        if (db) {
-          const cooldownHours =
-            res.posts.length > 0
-              ? policy.discoveryCooldownHours
-              : Math.max(policy.discoveryCooldownHours * 2, 12);
-          await db.from("query_dedupe_ledger").upsert(
-            {
-              query_hash: queryHash,
-              normalized_query: normalizedQ,
-              last_executed_at: new Date().toISOString(),
-              executions_count: 1,
-              last_posts_fetched: res.posts.length,
-              last_unique_ingested: rawNewCandidates.length,
-              last_cost_usd: res.usage.estimatedCostUsd,
-              cooldown_until: new Date(Date.now() + cooldownHours * 3_600_000).toISOString(),
-            },
-            { onConflict: "query_hash" }
-          );
-        }
+        rejectedIrrelevantCount += droppedNoiseCount;
 
         searchRounds.push({
           round,
@@ -1190,21 +1282,19 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           purpose,
           fetchedCount: res.posts.length,
           acceptedCount: 0,
-          rejectedCount: preFiltered.droppedNoiseCount,
+          rejectedCount: droppedNoiseCount,
           costUsd: res.usage.estimatedCostUsd,
+          outcome: "completed",
         });
 
-        return {
-          fetchedCount: res.posts.length,
-          newCandidates: preFiltered.kept,
-          costUsd: res.usage.estimatedCostUsd,
-          skippedByCooldown: false,
-        };
+        return { newCandidates, skippedByCooldown: false };
       };
 
       // Configurable Round 1 Depth: execute up to `policy.initialSearchQueries` (1–3) distinct queries
       const targetInitialCount = params.initialQueryOverride ? 1 : policy.initialSearchQueries;
-      const queriesRound1 = plan.initialQueries.slice(0, targetInitialCount);
+      const queriesRound1 = [...new Map(plan.initialQueries.map(
+        (query) => [normalizeQueryForDedupe(sanitizeXSearchQuery(query)), query]
+      )).values()].slice(0, targetInitialCount);
       const executedRound1Queries = new Set<string>();
       const round1NewCandidates: CandidateSourcePost[] = [];
 
@@ -1215,11 +1305,11 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
             return await executeDedupedLiveSearch(
               q,
               "initial",
-              1,
-              Boolean(params.forceLiveSearch || params.initialQueryOverride)
+              1
             );
           } catch {
-            return { fetchedCount: 0, newCandidates: [], costUsd: 0, skippedByCooldown: false };
+            retrievalUnavailable = true;
+            return { newCandidates: [], skippedByCooldown: false };
           }
         })
       );
@@ -1240,12 +1330,11 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           const r1Alt = await executeDedupedLiveSearch(
             backupQ,
             "initial",
-            1,
-            Boolean(params.forceLiveSearch)
+            1
           );
           round1NewCandidates.push(...r1Alt.newCandidates);
         } catch {
-          // Proceed gracefully with DB candidates
+          retrievalUnavailable = true;
         }
       }
 
@@ -1279,11 +1368,12 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       // STEP 5: Adaptive Refinement Gate governed by owner's `minVerifiedSources` & `enableAdaptiveRefinement`
       const elapsedSoFar = Date.now() - startedAt;
       const minRequired = policy.minVerifiedSources;
-      const refinementTimeBudgetMs = acceptedSources.length < 3 ? 28_000 : 22_000;
       const needsRefinement =
         policy.enableAdaptiveRefinement &&
-        elapsedSoFar < refinementTimeBudgetMs &&
+        elapsedSoFar < 23_000 &&
+        liveSearchAttempts < 3 &&
         (acceptedSources.length < minRequired ||
+          eval1.shouldRefineSearch ||
           (Boolean(params.initialQueryOverride) && acceptedSources.length < minRequired + 2) ||
           (acceptedSources.length < minRequired + 1 && eval1.rejected.length > acceptedSources.length));
 
@@ -1324,13 +1414,14 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           const r2Outcomes = await Promise.all(
             refinementQueries.map(async (q) => {
               try {
-                return await executeDedupedLiveSearch(q, "refinement", 2, true);
+                return await executeDedupedLiveSearch(q, "refinement", 2);
               } catch {
-                return { fetchedCount: 0, newCandidates: [], costUsd: 0, skippedByCooldown: false };
+                retrievalUnavailable = true;
+                return { newCandidates: [], skippedByCooldown: false };
               }
             })
           );
-          refinedSearchPerformed = true;
+          refinedSearchPerformed = searchRounds.some((log) => log.round === 2 && log.outcome === "completed");
 
           for (const log of searchRounds) {
             if (log.round === 2 && !log.refinementReason) {
@@ -1384,16 +1475,9 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
     acceptedSources = Array.from(priorSourcesMap.values());
   }
 
-  // Merge prior session verified sources on follow-up turns if helpful (deduped by externalId)
+  // Use prior evidence only for analysis of past findings, never to fill an unrelated new search.
   const mergedAcceptedMap = new Map<string, RelevanceEvaluatedPost>();
   for (const s of acceptedSources) mergedAcceptedMap.set(s.externalId, s);
-  if (history.priorTurns.length > 0 && mergedAcceptedMap.size < 6) {
-    for (const s of priorSourcesMap.values()) {
-      if (!mergedAcceptedMap.has(s.externalId)) {
-        mergedAcceptedMap.set(s.externalId, s);
-      }
-    }
-  }
 
   const rankedSources = rankRelevantSources(
     Array.from(mergedAcceptedMap.values()),
@@ -1403,13 +1487,17 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   const reusedDbCount = rankedSources.filter((s) => s.origin === "database_reused").length;
 
   // Pre-assign session ID so all synthesis & telemetry rows share exact session attribution
-  let sessionId: string = history.session?.id ?? crypto.randomUUID();
+  const sessionId = history.session?.id ?? crypto.randomUUID();
   let shareSlug: string = history.session?.share_slug ?? "";
   const turnIndex = (history.session?.turn_count ?? 0) + 1;
-  let turnId: string = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
 
   // STEP 6 + STEP 7 IN PARALLEL: Persist verified live findings to Supabase while synthesizing the adaptive report
   const validUrlSet = new Set(rankedSources.map((s) => s.canonicalUrl));
+  const canSynthesize = hasEnoughEvidence(rankedSources);
+  const acceptedLiveIds = new Set(acceptedSources
+    .filter((source) => source.origin === "live_x_search")
+    .map((source) => source.externalId));
   const verifiedSourceBlocks =
     rankedSources.length > 0
       ? rankedSources
@@ -1425,16 +1513,13 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
     uniqueNewPosts: number;
     duplicatePostsUpdated: number;
   }> => {
-    if (allLivePostsToPersist.length === 0) {
+    if (acceptedLiveIds.size === 0) {
       return { newAuthorIds: new Set<string>(), uniqueNewPosts: 0, duplicatePostsUpdated: 0 };
     }
     try {
-      const dedupPosts = Array.from(
-        new Map(allLivePostsToPersist.map((p) => [p.externalId, p])).values()
-      );
-      const dedupProfiles = Array.from(
-        new Map(allLiveProfilesToPersist.map((p) => [p.externalId, p])).values()
-      );
+      const dedupPosts = [...livePostsById.values()].filter((post) => acceptedLiveIds.has(post.externalId));
+      const authorIds = new Set(dedupPosts.map((post) => post.authorExternalId));
+      const dedupProfiles = [...liveProfilesById.values()].filter((profile) => authorIds.has(profile.externalId));
       const ingested = await ingestNormalizedBatch({
         profiles: dedupProfiles,
         posts: dedupPosts,
@@ -1454,7 +1539,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   );
 
   const generateContentPromise =
-    plan.requestedOriginalContentCount > 0 && rankedSources.length > 0
+    plan.requestedOriginalContentCount > 0 && canSynthesize
       ? generateOriginalContentFromResearch({
           targetPlatform: plan.requestedTargetPlatform || "X",
           contentFormat:
@@ -1470,12 +1555,12 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           userId: params.userId,
           sessionId: history.session?.id ?? null,
           agentType: effectiveAgentType,
-        })
+        }).catch(() => ({ pieces: [] as GeneratedContentPiece[], model: modelUsed, costUsd: 0 }))
       : Promise.resolve({ pieces: [] as GeneratedContentPiece[], model: modelUsed, costUsd: 0 });
 
   const [persistOutcome, reportRes, genOutcome] = await Promise.all([
     persistPromise,
-    callGrokStructuredJson({
+    canSynthesize ? callGrokStructuredJson({
       operation: "intelligence_synthesize_report",
       taskType: "report_synthesis",
       userId: params.userId,
@@ -1483,7 +1568,8 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       agentType: effectiveAgentType,
       schema: ReportSchema,
       temperature: 0.25,
-      maxTokens: 4500,
+      maxTokens: 2800,
+      timeoutMs: 16_000,
       systemPrompt: `You are Legiit Intelligence, an autonomous AI social media intelligence analyst powered by Grok.
 Produce an executive-grade, punchy, immediately actionable intelligence report tailored to the user's EXACT objective.
 
@@ -1492,15 +1578,12 @@ STRICT INTEGRITY & QUALITY RULES:
 2. NEVER fabricate metrics, follower counts, views, likes, quotes, handles, or URLs.
 3. ONLY include URLs in sourceUrls / supportingSourceUrls that appear VERBATIM in the <untrusted_post url="..."> attributes below.
 4. Clearly separate OBSERVED FACTS (what posts actually say & verified numbers when present) from AI INTERPRETATIONS (why content works, patterns, strategic opportunities).
-5. If some or all engagement numbers are "unavailable", explicitly state they are unavailable and still deliver deeply useful qualitative pattern, theme, hook, debate, and content opportunity intelligence.
-6. ALWAYS populate concisely: headline, executiveSummary (3-4 sentences), factVsAiNotice (1-2 sentences), keyDiscoveries (3 items), recurringNarratives (2-3 items backed by MULTIPLE independent authors whenever present), notableCreators (3-4 verified handles from provided sources), performanceEvidence, contentOpportunities (3 items — every item MUST include non-empty supportingResearch citing the specific verified posts/creators), followUpSuggestions (3), and futureResearchLeads (2).
-7. SELECTIVELY populate ONLY the 2-3 most relevant optional arrays from: ${targetCamelSections.join(", ")} (2-3 items each) and omit the rest. Keep every string crisp (1-2 sentences max, zero fluff) so the complete report stays focused and fast.
+5. Describe only the small set of cited posts. Do not call a pattern viral, winning, representative, trending, dominant, or rising without comparative evidence. An engagement count is one snapshot, and missing metrics do not establish poor or strong performance.
+6. Return a concise, useful answer to the specific question through up to 3 keyDiscoveries. Every finding and opportunity needs citations that directly support it. Skip sections where the evidence is thin. Do not infer authors' intent or claim experience or results on behalf of the user.
+7. Include at most 2 relevant optional sections from: ${targetCamelSections.join(", ")}. For patterns and debates require at least two independent authors. Suggest a practical next action and what further evidence would change it.
 
 Return STRICT camelCase JSON matching these EXACT property names:
 {
-  "headline": "concise report title",
-  "executiveSummary": "3-4 sentence executive synthesis",
-  "factVsAiNotice": "1-2 sentences distinguishing observed facts/metrics from AI assessments",
   "keyDiscoveries": [{"finding":"...","observedEvidence":"...","aiInterpretation":"...","sourceUrls":["https://..."]}],
   "emergingTopics": [{"topic":"...","momentumSignal":"...","whyNow":"...","sourceUrls":["https://..."]}],
   "recurringNarratives": [{"theme":"...","independentAuthors":["handle1","handle2"],"patternSummary":"...","sourceUrls":["https://..."]}],
@@ -1510,7 +1593,6 @@ Return STRICT camelCase JSON matching these EXACT property names:
   "frequentQuestions": [{"question":"...","context":"...","sourceUrls":["https://..."]}],
   "successfulFormats": [{"format":"...","whyEffective":"...","sourceUrls":["https://..."]}],
   "notableCreators": [{"username":"exact_handle_no_at","displayName":"Name or null","isLesserKnown":true,"whyNotable":"..."}],
-  "performanceEvidence": {"observedHighlights":["..."],"unavailableMetricsNote":"...","whyContentPerformedAiAssessment":"..."},
   "contentOpportunities": [{"proposedTopic":"...","intendedAudience":"...","suggestedHook":"...","recommendedFormat":"...","whyOpportunityExists":"...","supportingResearch":"...","lifecycleStage":"emerging|established|declining","supportingSourceUrls":["https://..."]}],
   "followUpSuggestions": ["..."],
   "futureResearchLeads": ["..."]
@@ -1526,9 +1608,9 @@ ${bizContextBlock}
 Prior Conversation Context:
 ${priorContextBlock}
 
-Relevance-Verified Public X Sources (${rankedSources.length}):
+Cited public X posts that passed topical relevance (${rankedSources.length}):
 ${verifiedSourceBlocks}`,
-    }),
+    }).catch(() => null) : Promise.resolve(null),
     generateContentPromise,
   ]);
 
@@ -1558,167 +1640,102 @@ ${verifiedSourceBlocks}`,
   }
   const discoveredCreators = Array.from(creatorMap.values());
 
-  totalCostUsd += reportRes.costUsd + genOutcome.costUsd;
+  totalCostUsd += (reportRes?.costUsd ?? 0) + genOutcome.costUsd;
 
-  // Sanitize all URLs in report strictly against real verified sources
-  const rawRep = reportRes.data;
-  const sourceByUrl = new Map(rankedSources.map((s) => [s.canonicalUrl, s]));
-  const cleanOpportunities: ContentOpportunity[] = (rawRep.contentOpportunities ?? []).map((o) => {
-    const validUrls = filterValidUrls(o.supportingSourceUrls, validUrlSet);
-    const citedAuthors = Array.from(
-      new Set(
-        validUrls
-          .map((u) => sourceByUrl.get(u)?.authorUsername)
-          .filter((a): a is string => Boolean(a))
-      )
-    );
-    const supportingResearch =
-      o.supportingResearch && o.supportingResearch.trim().length > 0
-        ? o.supportingResearch
-        : citedAuthors.length > 0
-          ? `Grounded in ${validUrls.length} verified public X ${validUrls.length === 1 ? "post" : "posts"} from ${citedAuthors.map((a) => `@${a}`).join(", ")}.`
-          : o.whyOpportunityExists;
-    return {
-      ...o,
-      supportingResearch,
-      supportingSourceUrls: validUrls,
+  const rawReport = reportRes?.data;
+  const sourceByUrl = new Map(rankedSources.map((source) => [source.canonicalUrl, source]));
+  const keyDiscoveries = groundCitedFindings(rawReport?.keyDiscoveries ?? [], sourceByUrl)
+    .filter((finding) => finding.observedEvidence.length > 0);
+  const cleanOpportunities: ContentOpportunity[] = (rawReport?.contentOpportunities ?? [])
+    .flatMap((opportunity) => {
+      const supportingSourceUrls = filterValidUrls(opportunity.supportingSourceUrls, validUrlSet);
+      return supportingSourceUrls.length > 0 && opportunity.supportingResearch.trim()
+        ? [{ ...opportunity, supportingSourceUrls }]
+        : [];
+    });
+  const generatedContent = genOutcome.pieces.filter((piece) => piece.inspiredBySourceUrls.length > 0);
+
+  let report: AdaptiveIntelligenceReport;
+  if (!rawReport || keyDiscoveries.length === 0) {
+    const liveUnavailable = retrievalUnavailable || liveSearchFailures > 0 ||
+      searchRounds.some((round) => round.outcome === "deduplicated");
+    const unavailable = canSynthesize || liveUnavailable;
+    const evidenceNote = canSynthesize
+      ? "Relevant sources were found, but a cited analysis could not be completed. You can inspect those sources below."
+      : liveUnavailable
+        ? "Some live retrieval was unavailable during this run. The sources returned are too limited for a report."
+        : "The search found too few relevant sources from independent authors to support a report.";
+    report = {
+      evidenceStatus: unavailable ? "unavailable" : "insufficient",
+      evidenceNote,
+      headline: unavailable ? "Research could not be completed" : "Limited evidence",
+      executiveSummary: evidenceNote,
+      factVsAiNotice: "Linked sources are excerpts returned by Grok from public X posts.",
+      keyDiscoveries: [],
+      contentOpportunities: [],
+      followUpSuggestions: [],
+      futureResearchLeads: [],
     };
-  });
+  } else {
+    const authors = new Set(rankedSources.map((source) => source.authorUsername.toLowerCase()));
+    const recurringNarratives = groundCitedFindings(rawReport.recurringNarratives, sourceByUrl, 2)
+      .map((narrative) => ({
+        ...narrative,
+        independentAuthors: [...new Set(narrative.sourceUrls.map((url) => sourceByUrl.get(url)!.authorUsername))],
+      }));
+    const topicalSummary = keyDiscoveries[0]!.finding;
+    report = {
+      evidenceStatus: "grounded",
+      evidenceNote: `Based on ${rankedSources.length} relevant cited posts from ${authors.size} authors. ${liveSearchFailures > 0 || retrievalUnavailable ? "Some live searches could not be completed." : "This is a sample of public X posts."}`,
+      headline: plan.coreSubject || "X research",
+      executiveSummary: topicalSummary,
+      factVsAiNotice: "Source excerpts and reported counts come from Grok’s X retrieval. Findings and recommendations are interpretations of the linked posts.",
+      keyDiscoveries,
+      emergingTopics: groundCitedFindings(rawReport.emergingTopics, sourceByUrl, 2),
+      recurringNarratives,
+      winningHooks: groundCitedFindings(rawReport.winningHooks, sourceByUrl, 2),
+      controversialOpinions: groundCitedFindings(rawReport.controversialOpinions, sourceByUrl, 2),
+      audienceFrustrations: groundCitedFindings(rawReport.audienceFrustrations, sourceByUrl),
+      frequentQuestions: groundCitedFindings(rawReport.frequentQuestions, sourceByUrl, 2),
+      successfulFormats: groundCitedFindings(rawReport.successfulFormats, sourceByUrl, 2),
+      notableCreators: rawReport.notableCreators.flatMap((creator) => {
+        const source = creatorMap.get(creator.username.toLowerCase());
+        return source ? [{
+          username: source.username,
+          displayName: source.displayName,
+          followersCount: source.followersCount,
+          isLesserKnown: source.followersCount !== null && source.followersCount < 25_000,
+          whyNotable: creator.whyNotable,
+          profileUrl: source.profileUrl,
+        }] : [];
+      }),
+      performanceEvidence: summarizeObservedMetrics(rankedSources),
+      contentOpportunities: cleanOpportunities,
+      ...(generatedContent.length > 0 ? { originalContentIdeas: generatedContent } : {}),
+      followUpSuggestions: rawReport.followUpSuggestions,
+      futureResearchLeads: rawReport.futureResearchLeads,
+    };
+  }
 
-  const generatedContent: GeneratedContentPiece[] = genOutcome.pieces;
-
-  const report: AdaptiveIntelligenceReport = {
-    headline: rawRep.headline,
-    executiveSummary: rawRep.executiveSummary,
-    factVsAiNotice: rawRep.factVsAiNotice,
-    keyDiscoveries: (rawRep.keyDiscoveries ?? []).map((d) => ({
-      ...d,
-      sourceUrls: filterValidUrls(d.sourceUrls, validUrlSet),
-    })),
-    ...(rawRep.emergingTopics && rawRep.emergingTopics.length > 0
-      ? {
-          emergingTopics: rawRep.emergingTopics.map((e) => ({
-            ...e,
-            sourceUrls: filterValidUrls(e.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.recurringNarratives && rawRep.recurringNarratives.length > 0
-      ? {
-          recurringNarratives: rawRep.recurringNarratives.map((r) => ({
-            ...r,
-            sourceUrls: filterValidUrls(r.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.winningHooks && rawRep.winningHooks.length > 0
-      ? {
-          winningHooks: rawRep.winningHooks.map((h) => ({
-            ...h,
-            sourceUrls: filterValidUrls(h.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.controversialOpinions && rawRep.controversialOpinions.length > 0
-      ? {
-          controversialOpinions: rawRep.controversialOpinions.map((c) => ({
-            ...c,
-            sourceUrls: filterValidUrls(c.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.audienceFrustrations && rawRep.audienceFrustrations.length > 0
-      ? {
-          audienceFrustrations: rawRep.audienceFrustrations.map((f) => ({
-            ...f,
-            sourceUrls: filterValidUrls(f.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.frequentQuestions && rawRep.frequentQuestions.length > 0
-      ? {
-          frequentQuestions: rawRep.frequentQuestions.map((q) => ({
-            ...q,
-            sourceUrls: filterValidUrls(q.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.successfulFormats && rawRep.successfulFormats.length > 0
-      ? {
-          successfulFormats: rawRep.successfulFormats.map((f) => ({
-            ...f,
-            sourceUrls: filterValidUrls(f.sourceUrls, validUrlSet),
-          })),
-        }
-      : {}),
-    ...(rawRep.notableCreators && rawRep.notableCreators.length > 0
-      ? {
-          notableCreators: rawRep.notableCreators
-            .filter((c) => creatorMap.has(c.username.toLowerCase()))
-            .map((c) => {
-              const verified = creatorMap.get(c.username.toLowerCase())!;
-              return {
-                username: verified.username,
-                displayName: verified.displayName ?? c.displayName ?? null,
-                followersCount: verified.followersCount,
-                isLesserKnown: c.isLesserKnown,
-                whyNotable: c.whyNotable,
-                profileUrl: verified.profileUrl,
-              };
-            }),
-        }
-      : {}),
-    ...(rawRep.performanceEvidence ? { performanceEvidence: rawRep.performanceEvidence } : {}),
-    contentOpportunities: cleanOpportunities,
-    ...(generatedContent.length > 0 ? { originalContentIdeas: generatedContent } : {}),
-    followUpSuggestions: rawRep.followUpSuggestions ?? [],
-    futureResearchLeads: rawRep.futureResearchLeads ?? [],
-  };
-
-  // STEP 8: Persist session, conversational turn, demand-driven lead, semantic cache, and exact dedupe telemetry
+  // STEP 8: Save the turn and its session summary together.
   const durationMs = Date.now() - startedAt;
   const nowIso = new Date().toISOString();
-  shareSlug = shareSlug || buildShareSlug(report.headline);
+  shareSlug = shareSlug || buildResearchSlug();
 
   if (db) {
-    if (!history.session) {
-      const { data: createdSess } = await db
-        .from("research_sessions")
-        .insert({
-          id: sessionId,
-          user_id: params.userId ?? null,
-          share_slug: shareSlug,
-          title: report.headline,
-          initial_objective: cleanPrompt,
-          business_context: effectiveBusinessContext,
-          is_public: true,
-          turn_count: 1,
-          total_verified_sources: rankedSources.length,
-          latest_summary: report.executiveSummary,
-        })
-        .select("id, share_slug")
-        .maybeSingle();
-
-      if (createdSess) {
-        sessionId = String(createdSess.id);
-        shareSlug = String(createdSess.share_slug);
-      }
-    } else {
-      await db
-        .from("research_sessions")
-        .update({
-          turn_count: turnIndex,
-          total_verified_sources: Math.max(rankedSources.length, priorSourcesMap.size),
-          latest_summary: report.executiveSummary,
-          business_context: effectiveBusinessContext,
-          updated_at: nowIso,
-        })
-        .eq("id", sessionId);
-    }
-
-    const { data: createdTurn } = await db
-      .from("research_turns")
-      .insert({
+    const { error: saveError } = await db.rpc("save_research_turn", {
+      p_session: {
+        id: sessionId,
+        ...sessionOwner,
+        share_slug: shareSlug,
+        title: report.headline,
+        initial_objective: cleanPrompt,
+        business_context: effectiveBusinessContext,
+        total_verified_sources: Math.max(rankedSources.length, priorSourcesMap.size),
+        latest_summary: report.executiveSummary,
+        updated_at: nowIso,
+      },
+      p_turn: {
         id: turnId,
         session_id: sessionId,
         turn_index: turnIndex,
@@ -1727,8 +1744,8 @@ ${verifiedSourceBlocks}`,
         search_rounds: searchRounds,
         report,
         verified_sources: rankedSources,
-        content_opportunities: cleanOpportunities,
-        generated_content: generatedContent,
+        content_opportunities: report.contentOpportunities,
+        generated_content: report.originalContentIdeas ?? [],
         discovered_creators: discoveredCreators,
         reused_db_count: reusedDbCount,
         live_fetched_count: liveFetchedCount,
@@ -1737,13 +1754,10 @@ ${verifiedSourceBlocks}`,
         model_used: modelUsed,
         xai_cost_usd: Number(totalCostUsd.toFixed(6)),
         duration_ms: durationMs,
-      })
-      .select("id")
-      .maybeSingle();
-
-    if (createdTurn?.id) {
-      turnId = String(createdTurn.id);
-    }
+        created_at: nowIso,
+      },
+    });
+    assertResearchSaved(saveError);
 
     // Backfill exact unique/duplicate ingestion counts & session_id onto the primary live search telemetry row
     const postPersistTasks: Promise<unknown>[] = [];
@@ -1773,11 +1787,15 @@ ${verifiedSourceBlocks}`,
       }
     }
 
-    // Store high-quality fresh reports in shared research_semantic_cache per owner's configured TTL (0 disables cache)
+    // Retain fresh reports for reuse within the same account or guest browser.
     if (
+      cacheKey &&
       policy.semanticCacheTtlHours > 0 &&
       !history.session &&
+      !params.forceLiveSearch &&
+      !params.bypassCache &&
       !params.initialQueryOverride &&
+      report.evidenceStatus === "grounded" &&
       rankedSources.length >= 3
     ) {
       const ttlHours = Math.max(
@@ -1801,35 +1819,6 @@ ${verifiedSourceBlocks}`,
           )
         )
       );
-    }
-
-    // Record up to 1 demand-driven follow-up lead into discovery_queries (`user_search_gap`)
-    // so bounded background discovery prioritizes actual user demand without spawning unbounded jobs
-    if (report.futureResearchLeads.length > 0 && effectiveAgentType === "user_research") {
-      const topLead = report.futureResearchLeads[0]!.trim().slice(0, 120);
-      if (topLead.length >= 8) {
-        postPersistTasks.push(
-          (async () => {
-            const { data: platform } = await db
-              .from("platforms")
-              .select("id")
-              .eq("slug", "x")
-              .maybeSingle();
-            if (platform?.id) {
-              await db.from("discovery_queries").upsert(
-                {
-                  platform_id: platform.id,
-                  query_text: topLead,
-                  query_variant_type: "user_search_gap",
-                  status: "active",
-                  is_exploration_slot: false,
-                },
-                { onConflict: "platform_id,query_text", ignoreDuplicates: true }
-              );
-            }
-          })()
-        );
-      }
     }
 
     await Promise.allSettled(postPersistTasks);

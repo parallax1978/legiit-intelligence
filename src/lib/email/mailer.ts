@@ -22,6 +22,7 @@ export async function sendSavedSearchDigestEmail(params: {
   to: string;
   searchName: string;
   posts: IndexedPostItem[];
+  idempotencyKey?: string;
 }): Promise<{ sent: boolean; error?: string }> {
   const mailer = getResendClient();
   if (!mailer) {
@@ -61,7 +62,7 @@ export async function sendSavedSearchDigestEmail(params: {
             Manage or disable alerts anytime at <a href="${escapeHtml(appUrl)}/saved">${escapeHtml(appUrl)}/saved</a>.
           </p>
         </div>`,
-    });
+    }, params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : undefined);
 
     const db = createServiceRoleClient();
     if (db) {

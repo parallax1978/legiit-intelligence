@@ -33,6 +33,7 @@ export async function checkAndConsumeQuota(params: {
   subjectKey: string;
   quotaType: QuotaType;
   limit: number;
+  requireDatabase?: boolean;
 }): Promise<QuotaCheckResult> {
   const safeLimit = Math.max(1, params.limit);
   const db = createServiceRoleClient();
@@ -52,6 +53,10 @@ export async function checkAndConsumeQuota(params: {
         limit: safeLimit,
       };
     }
+  }
+
+  if (params.requireDatabase) {
+    throw new Error("Research quota could not be verified.");
   }
 
   const today = new Date().toISOString().slice(0, 10);

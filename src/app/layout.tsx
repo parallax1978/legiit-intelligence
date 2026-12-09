@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import { ThemeProvider } from "@/components/theme-provider";
 import { SiteHeader } from "@/components/layout/site-header";
@@ -7,9 +7,13 @@ import { SiteFooter } from "@/components/layout/site-footer";
 import { getCurrentUserProfile } from "@/lib/auth/session";
 import { getAppUrl } from "@/lib/env";
 
-const inter = Inter({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+const inter = localFont({
+  src: [
+    { path: "./fonts/inter-latin-400.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/inter-latin-500.woff2", weight: "500", style: "normal" },
+    { path: "./fonts/inter-latin-600.woff2", weight: "600", style: "normal" },
+    { path: "./fonts/inter-latin-700.woff2", weight: "700", style: "normal" },
+  ],
   variable: "--font-inter",
   display: "swap",
 });
@@ -17,21 +21,18 @@ const inter = Inter({
 export const metadata: Metadata = {
   metadataBase: new URL(getAppUrl()),
   title: {
-    default: "Legiit Intelligence — X Social Research & Outlier Discovery",
+    default: "Legiit Intelligence | Find your next content idea",
     template: "%s | Legiit Intelligence",
   },
   description:
-    "Search real English X posts, discover unknown high-performing creators, track deterministic outlier scores, velocity, and topic trends. Free public launch.",
+    "See what people in your industry are talking about on X, learn from standout posts, and find ideas for what to create next.",
   openGraph: {
-    title: "Legiit Intelligence — X Social Research & Outlier Discovery",
+    title: "Legiit Intelligence | Find your next content idea",
     description:
       "Search real public English X posts, discover unknown creators, and inspect transparent outlier and velocity metrics.",
     type: "website",
     locale: "en_US",
     siteName: "Legiit Intelligence",
-  },
-  alternates: {
-    canonical: "/",
   },
 };
 

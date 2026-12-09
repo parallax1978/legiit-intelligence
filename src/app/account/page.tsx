@@ -1,8 +1,9 @@
 import Link from "next/link";
-import { getCurrentUserProfile } from "@/lib/auth/session";
-import { getRuntimeCapabilities } from "@/lib/env";
-import { createServiceRoleClient } from "@/lib/supabase/server";
 import { AccountDashboard } from "@/components/account/account-dashboard";
+import { authPath } from "@/lib/auth/redirects";
+import { getCurrentUserProfile } from "@/lib/auth/session";
+import { createServiceRoleClient } from "@/lib/supabase/server";
+import type { UserBusinessContext } from "@/lib/intelligence/types";
 
 export const dynamic = "force-dynamic";
 
@@ -10,58 +11,38 @@ export default async function AccountPage() {
   const user = await getCurrentUserProfile();
   if (!user) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-16 text-center space-y-4">
-        <h1 className="text-2xl font-bold text-[#101828] dark:text-white">
-          Sign in to manage your account
-        </h1>
-        <p className="text-sm text-[#475467] dark:text-[#98A2B3]">
-          Track your own public X handle via xAI Grok <code>x_search</code>, manage scoped REST/MCP
-          tokens, and inspect your free research quotas.
-        </p>
-        <Link
-          href="/auth/login"
-          className="inline-block rounded-xl brand-gradient px-5 py-2.5 text-sm font-semibold text-white"
-        >
-          Sign In
+      <section className="mx-auto max-w-2xl space-y-4 px-4 py-16">
+        <h1 className="text-3xl font-semibold text-[#101828] dark:text-white">Account settings</h1>
+        <p className="text-sm text-[#475467] dark:text-[#D0D5DD]">Sign in to manage your account and the context used in your research.</p>
+        <Link href={authPath("/auth/login", "/account")} className="inline-block rounded-xl brand-gradient px-5 py-2.5 text-sm font-semibold text-white">
+          Sign in
         </Link>
-      </div>
+      </section>
     );
   }
 
-  const caps = getRuntimeCapabilities();
   const db = createServiceRoleClient();
-
-  const [{ data: accounts }, { data: metrics }, { data: tokens }] = db
-    ? await Promise.all([
-        db
-          .from("connected_accounts")
-          .select("id, username, display_name, granted_scopes, status, last_synced_at")
-          .eq("user_id", user.id),
-        db
-          .from("private_account_metrics")
-          .select(
-            "id, external_post_id, post_text_excerpt, impressions, likes, replies, reposts, bookmarks, url_link_clicks, user_profile_clicks, metric_scope, authorized_fields"
-          )
-          .eq("user_id", user.id)
-          .order("published_at", { ascending: false })
-          .limit(25),
-        db
-          .from("api_tokens")
-          .select("id, name, token_prefix, scopes, last_used_at, revoked_at, created_at")
-          .eq("user_id", user.id)
-          .order("created_at", { ascending: false }),
-      ])
-    : [{ data: [] }, { data: [] }, { data: [] }];
+  const result = db
+    ? await db.from("user_business_profiles")
+        .select("business_description, target_audience, niche_interests, content_objectives")
+        .eq("user_id", user.id)
+        .maybeSingle()
+    : null;
+  const profile = result?.data;
+  const context: UserBusinessContext | null = profile
+    ? {
+        businessDescription: profile.business_description,
+        targetAudience: profile.target_audience,
+        nicheInterests: profile.niche_interests,
+        contentObjectives: profile.content_objectives,
+      }
+    : null;
 
   return (
-    <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-8">
-      <AccountDashboard
-        user={user}
-        xaiConfigured={caps.xaiConfigured}
-        connectedAccounts={(accounts ?? []) as never[]}
-        privateMetrics={(metrics ?? []) as never[]}
-        initialTokens={(tokens ?? []) as never[]}
-      />
-    </div>
+    <AccountDashboard
+      email={user.email}
+      context={context}
+      canEditContext={Boolean(result && !result.error)}
+    />
   );
 }

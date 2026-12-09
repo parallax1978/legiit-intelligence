@@ -69,6 +69,7 @@ export interface CandidateSourcePost {
   outlierScore: number | null;
   origin: "database_reused" | "live_x_search";
   queryOrigin: string;
+  citationUrl?: string;
 }
 
 export interface RelevanceEvaluatedPost extends CandidateSourcePost {
@@ -87,6 +88,7 @@ export interface SearchRoundLog {
   rejectedCount: number;
   refinementReason?: string;
   costUsd: number;
+  outcome?: "completed" | "failed" | "deduplicated";
 }
 
 export interface ContentOpportunity {
@@ -111,6 +113,8 @@ export interface GeneratedContentPiece {
 }
 
 export interface AdaptiveIntelligenceReport {
+  evidenceStatus?: "grounded" | "insufficient" | "unavailable";
+  evidenceNote?: string;
   headline: string;
   executiveSummary: string;
   factVsAiNotice: string;

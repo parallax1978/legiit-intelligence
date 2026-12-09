@@ -14,16 +14,23 @@ interface TestOutcome {
   details: Record<string, unknown>;
 }
 
+let researchGuestCookie: string | undefined;
+
 async function postResearch(payload: Record<string, unknown>) {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (CRON_SECRET) {
     headers.Authorization = `Bearer ${CRON_SECRET}`;
   }
+  if (researchGuestCookie) headers.Cookie = researchGuestCookie;
   const res = await fetch(`${BASE}/api/intelligence/research`, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
   });
+  for (const cookie of res.headers.getSetCookie()) {
+    const guest = /^li_research_guest=[a-f0-9]{64}(?=;|$)/.exec(cookie);
+    if (guest) researchGuestCookie = guest[0];
+  }
   const text = await res.text();
   try {
     return { status: res.status, json: JSON.parse(text) };
@@ -219,7 +226,7 @@ async function main() {
       reusedDbCount: seoFollowSession.json.reusedDbCount,
       liveFetchedCount: seoFollowSession.json.liveFetchedCount,
       verifiedSources: (seoFollowSession.json.verifiedSources ?? []).length,
-      shareUrl: `${BASE}/research/${seoFollowSession.json.shareSlug}`,
+      privateReportUrl: `${BASE}/research/${seoFollowSession.json.shareSlug}`,
     },
   });
 
@@ -285,7 +292,7 @@ async function main() {
       fbPieces.length >= 3,
     details: {
       sessionId: aiTurn1.json.sessionId,
-      shareUrl: `${BASE}/research/${aiTurn1.json.shareSlug}`,
+      privateReportUrl: `${BASE}/research/${aiTurn1.json.shareSlug}`,
       turn1Headline: aiTurn1.json.report?.headline,
       turn2Headline: aiTurn2.json.report?.headline,
       turn3OriginalFacebookPostsCount: fbPieces.length,

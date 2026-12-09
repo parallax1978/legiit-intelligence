@@ -1029,11 +1029,12 @@ STRICT DATA INTEGRITY RULES:
       maxTurns: 1,
       timeoutMs: options?.timeoutMs,
       jsonSchema: { name: "x_refresh_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
-      instructions: `You MUST call x_thread_fetch via x_search for each requested post ID to fetch its current live text and observed public metrics.
+      instructions: `Use x_thread_fetch via x_search to fetch each exact status at the listed permalink.
 STRICT DATA INTEGRITY RULES:
-- ONLY return live posts verified by x_thread_fetch right now.
+- Return only the listed original statuses that x_thread_fetch actually returned. Omit surrounding replies, parent posts, quote targets, and other thread material unless separately listed.
+- Preserve each status ID, full author handle, and the first 380 characters of its verbatim post text. Cite each returned original status.
 - Return null for any unobserved metric. Omit posts that were not returned by the tool.`,
-      prompt: `Call x_thread_fetch to check current live status and metrics for X post IDs: ${bounded.join(", ")}`,
+      prompt: `Fetch these exact public X statuses and their observed counts:\n${bounded.map((id) => `https://x.com/i/status/${id}`).join("\n")}`,
     });
 
     const normalized = this.normalizeFromGrokOutput(

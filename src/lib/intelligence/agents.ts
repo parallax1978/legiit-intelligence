@@ -27,7 +27,7 @@ interface BriefingRuntimeState {
   performanceVersion?: number;
 }
 
-const BRIEFING_RUNTIME_KEY = "briefing_runtime_state_performance_v3";
+const BRIEFING_RUNTIME_KEY = "briefing_runtime_state_performance_v4";
 const BRIEFING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MINIMUM_BRIEFING_AUTHORS = 3;
 const FIRST_ATTEMPT_INTERVAL_MS = 4 * 60_000;

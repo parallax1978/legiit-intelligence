@@ -172,12 +172,13 @@ describe("live performance research flow", () => {
     const standardResponse = mocks.chat.getMockImplementation()!;
     mocks.chat.mockImplementation(async (request) => {
       if (!request.operation.startsWith("intelligence_synthesize_report")) return standardResponse(request);
-      expect(request.systemPrompt).toContain("Suggest one topic to try");
+      expect(request.systemPrompt).toContain("Suggest one specific topic to try");
+      const copiedHook = "with concrete insights about search rankings and a fresh tactic to try";
       return {
         data: request.schema.parse({
           contentOpportunities: [{
             proposedTopic: "Walk through a ranking experiment",
-            suggestedHook: "Here’s a test you can repeat",
+            suggestedHook: request.operation.endsWith("_retry") ? "Here’s a test you can repeat" : copiedHook,
             recommendedFormat: "Annotated walkthrough",
             supportingResearch: "One cited post describes a ranking experiment.",
             supportingSourceUrls: ["S1"],
@@ -204,6 +205,7 @@ describe("live performance research flow", () => {
     expect(result.report.keyDiscoveries).toEqual([]);
     expect(result.report.contentOpportunities).toMatchObject([{
       proposedTopic: "Walk through a ranking experiment",
+      suggestedHook: "Here’s a test you can repeat",
       supportingSourceUrls: [result.verifiedSources[0]!.canonicalUrl],
     }]);
   });

@@ -71,7 +71,7 @@ function indexedPost(index: number, views: number, overrides: Record<string, unk
   };
 }
 
-function indexedHistory(posts: ReturnType<typeof indexedPost>[] = []) {
+function indexedHistory(posts: ReturnType<typeof indexedPost>[] = [], author = "example") {
   const chain = {
     select: vi.fn().mockReturnThis(),
     in: vi.fn().mockReturnThis(),
@@ -79,7 +79,7 @@ function indexedHistory(posts: ReturnType<typeof indexedPost>[] = []) {
     not: vi.fn().mockReturnThis(),
     gte: vi.fn().mockReturnThis(),
     order: vi.fn().mockReturnThis(),
-    limit: vi.fn().mockResolvedValue({ data: [{ username_lower: "example", posts }], error: null }),
+    limit: vi.fn().mockResolvedValue({ data: [{ username_lower: author, posts }], error: null }),
   };
   from.mockImplementation((table: string) => table === "profiles" ? chain : {
     select: vi.fn().mockReturnThis(),
@@ -343,5 +343,96 @@ describe("Exceptional performance qualification", () => {
     expect(result.qualified[0]?.performanceQualification).toMatchObject({
       method: "absolute_threshold", followers: 1_000, authorVerification: "exact_id_corroborated",
     });
+  });
+
+  it("batches four distinct neutral authors and qualifies a different unknown audience only by history", async () => {
+    const sources = ["first", "first", "second", "third", "fourth", "fifth"].map((authorUsername, index) => {
+      const externalId = `200000000000000010${index}`;
+      const url = `https://x.com/i/status/${externalId}`;
+      return target({
+        externalId, authorUsername, authorFollowersCount: null,
+        canonicalUrl: url, citationUrl: url,
+      });
+    });
+    indexedHistory([1_000, 2_000, 3_000].map((views, index) => {
+      const post = indexedPost(index + 1, views);
+      const url = `https://x.com/second/status/${post.external_id}`;
+      return { ...post, canonical_url: url, provenance: { citationUrl: url } };
+    }), "second");
+    const matchingSource = sources[2]!;
+    lookupProfileByUsername.mockResolvedValue({ profile: null, usage: { requestCount: 1 } });
+    batchLookupPosts.mockResolvedValue({
+      posts: [{
+        externalId: matchingSource.externalId,
+        authorUsername: matchingSource.authorUsername,
+        canonicalUrl: matchingSource.canonicalUrl,
+        provenance: { citationUrl: matchingSource.canonicalUrl },
+        text: matchingSource.text,
+      }],
+      nativePostsFetched: 1,
+      usage: { requestCount: 1 },
+    });
+    const result = await qualifyExceptionalPerformance(sources, { now, maxAuthorLookups: 2 });
+    expect(lookupProfileByUsername).toHaveBeenCalledWith("first", expect.anything());
+    expect(batchLookupPosts).toHaveBeenCalledWith(
+      [sources[0]!.externalId, sources[2]!.externalId, sources[3]!.externalId, sources[4]!.externalId],
+      expect.anything()
+    );
+    expect(result.qualified).toHaveLength(1);
+    expect(result.qualified[0]?.performanceQualification).toMatchObject({
+      authorUsername: "second", followers: null, method: "creator_baseline",
+      comparator: { median: 2_000, multiple: 6 },
+    });
+    const smaller = await qualifyExceptionalPerformance(sources, { now, maxAuthorLookups: 2, audience: "smaller" });
+    expect(smaller.qualified).toEqual([]);
+  });
+
+  it("carries exact verification into the next pass without recording a creator lookup for that author", async () => {
+    const sources = ["first", "second"].map((authorUsername, index) => {
+      const externalId = `200000000000000012${index}`;
+      const url = `https://x.com/i/status/${externalId}`;
+      return target({ externalId, authorUsername, authorFollowersCount: null, canonicalUrl: url, citationUrl: url });
+    });
+    const second = sources[1]!;
+    lookupProfileByUsername
+      .mockResolvedValueOnce({ profile: null, usage: { requestCount: 1 } })
+      .mockResolvedValueOnce({
+        profile: {
+          username: "second", followersCount: 1_000, observedAt: ago(0),
+          isProtected: false, provenance: { provider: "xai_grok" },
+        },
+        usage: { requestCount: 1 },
+      });
+    batchLookupPosts.mockResolvedValue({
+      posts: [{
+        externalId: second.externalId, authorUsername: second.authorUsername,
+        canonicalUrl: second.canonicalUrl, provenance: { citationUrl: second.canonicalUrl }, text: second.text,
+      }],
+      nativePostsFetched: 1,
+      usage: { requestCount: 1 },
+    });
+    const firstPass = await qualifyExceptionalPerformance(sources, { now, maxAuthorLookups: 2 });
+    expect(firstPass.lookupAuthors).toEqual(["first"]);
+    expect(firstPass.attemptedStatusIds).toEqual(sources.map((source) => source.externalId));
+    expect(firstPass.qualified).toEqual([]);
+
+    const nextOptions = {
+      now, maxAuthorLookups: 1,
+      excludeLookupAuthors: new Set(firstPass.lookupAuthors),
+      attemptedStatusIds: new Set(firstPass.attemptedStatusIds),
+      authorRechecks: new Map(firstPass.authorRechecks.map((proof) => [proof.postId, proof])),
+    };
+    const secondPass = await qualifyExceptionalPerformance(sources, nextOptions);
+    expect(lookupProfileByUsername).toHaveBeenLastCalledWith("second", expect.anything());
+    expect(batchLookupPosts).toHaveBeenCalledTimes(1);
+    expect(secondPass.qualified[0]?.performanceQualification).toMatchObject({
+      authorUsername: "second", followers: 1_000, authorVerification: "exact_id_corroborated",
+    });
+
+    const revised = await qualifyExceptionalPerformance(
+      [{ ...second, text: "Different source excerpt after initial retrieval.", authorFollowersCount: 1_000 }],
+      { ...nextOptions, maxAuthorLookups: 0 },
+    );
+    expect(revised.qualified).toEqual([]);
   });
 });

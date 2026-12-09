@@ -41,7 +41,18 @@ type QualificationOptions = {
   timeoutMs?: number;
   now?: number;
   excludeLookupAuthors?: ReadonlySet<string>;
+  attemptedStatusIds?: ReadonlySet<string>;
+  authorRechecks?: ReadonlyMap<string, AuthorRecheck>;
 };
+
+interface AuthorRecheck {
+  postId: string;
+  sourceAuthor: string;
+  sourceUrl: string;
+  sourceText: string;
+  authorCitationUrl: string;
+  authorCorroboration: NonNullable<PerformanceQualification["authorCorroboration"]>;
+}
 
 type QualificationGap =
   | "metricFloor"
@@ -314,6 +325,8 @@ export async function qualifyExceptionalPerformance(
   unqualifiedCount: number;
   usage: ProviderUsageEvent[];
   lookupAuthors: string[];
+  attemptedStatusIds: string[];
+  authorRechecks: AuthorRecheck[];
   vetoedPostIds: string[];
   diagnostics: QualificationDiagnostics;
 }> {
@@ -322,7 +335,8 @@ export async function qualifyExceptionalPerformance(
     comparisonUnavailable: 0, notExceptional: 0, checkUnavailable: 0,
   };
   const unqualified = {
-    qualified: [], unqualifiedCount: sources.length, usage: [], lookupAuthors: [], vetoedPostIds: [], diagnostics,
+    qualified: [], unqualifiedCount: sources.length, usage: [], lookupAuthors: [],
+    attemptedStatusIds: [], authorRechecks: [], vetoedPostIds: [], diagnostics,
   };
   const now = options.now ?? Date.now();
   const db = createServiceRoleClient();
@@ -341,21 +355,20 @@ export async function qualifyExceptionalPerformance(
     return unqualified;
   }
 
-  const makeTarget = (source: RelevanceEvaluatedPost) => ({
-    ...source,
-    authorVerification: isQualifiedPerformanceSource(source)
-      ? source.performanceQualification.authorVerification
-      : undefined,
-    authorCitationUrl: isQualifiedPerformanceSource(source)
-      ? source.performanceQualification.authorCitationUrl
-      : undefined,
-    authorCorroboration: isQualifiedPerformanceSource(source)
-      ? source.performanceQualification.authorCorroboration
-      : undefined,
-    followerObservation: isQualifiedPerformanceSource(source)
-      ? source.performanceQualification.followerObservation
-      : undefined,
-  });
+  const makeTarget = (source: RelevanceEvaluatedPost) => {
+    const proof = isQualifiedPerformanceSource(source) ? source.performanceQualification : undefined;
+    const previous = options.authorRechecks?.get(source.externalId);
+    const recheck = previous && previous.postId === source.externalId &&
+      previous.sourceAuthor === source.authorUsername.toLowerCase() &&
+      previous.sourceUrl === source.canonicalUrl && previous.sourceText === source.text ? previous : undefined;
+    return {
+      ...source,
+      authorVerification: proof?.authorVerification ?? (recheck ? "exact_id_corroborated" as const : undefined),
+      authorCitationUrl: proof?.authorCitationUrl ?? recheck?.authorCitationUrl,
+      authorCorroboration: proof?.authorCorroboration ?? recheck?.authorCorroboration,
+      followerObservation: proof?.followerObservation,
+    };
+  };
   const evaluations = sources.map((source) =>
     qualifyPost(makeTarget(source), [...indexed, ...sources], now, options.audience)
   );
@@ -374,27 +387,48 @@ export async function qualifyExceptionalPerformance(
   const profileAuthor = audienceCandidate?.authorUsername.toLowerCase();
   const profileNeedsTimeline = audienceCandidate && verifyAuthor(makeTarget(audienceCandidate)) === null;
   const remainingSlots = Math.max(0, maxLookups - Number(Boolean(profileAuthor)));
-  const recheckTargets = remainingSlots > 0 ? needsHistory.filter((source) => {
-    if (!hasAbsoluteScale(source) || verifyAuthor(makeTarget(source))) return false;
+  const neutral = sources.filter((source, index) => evaluations[index]?.canCheckCreator &&
+    hasAbsoluteScale(source) && !options.attemptedStatusIds?.has(source.externalId) &&
+    !verifyAuthor(makeTarget(source)));
+  const directlyPromising = neutral.filter((source) => {
     if (source.authorFollowersCount === null) return source.authorUsername.toLowerCase() === profileAuthor;
     const followers = source.authorFollowersCount;
-    return followers <= SMALL_CREATOR_FOLLOWER_LIMIT && PERFORMANCE_METRICS.some((metric) =>
-      (getPerformanceCount(source, metric) ?? 0) >= Math.ceil(followers * PERFORMANCE_RULES[metric].audienceRatio)
-    );
-  }).slice(0, 6) : [];
+    return followers <= SMALL_CREATOR_FOLLOWER_LIMIT && PERFORMANCE_METRICS.some((metric) => {
+      const { absoluteFloor, audienceRatio } = PERFORMANCE_RULES[metric];
+      return (getPerformanceCount(source, metric) ?? 0) >=
+        Math.max(absoluteFloor, Math.ceil(followers * audienceRatio));
+    });
+  });
+  const canCompareIndexed = options.audience !== "smaller" && neutral.some((source) =>
+    indexed.filter((sample) => sample.authorUsername.toLowerCase() === source.authorUsername.toLowerCase() &&
+      sample.contentFormat === source.contentFormat && sample.postType === source.postType).length >= MINIMUM_COMPARABLE_POSTS
+  );
+  const recheckTargets: RelevanceEvaluatedPost[] = [];
+  if (remainingSlots > 0 && (maxLookups > 1 || directlyPromising.length > 0 || canCompareIndexed)) {
+    const seenAuthors = new Set<string>();
+    for (const source of [...directlyPromising, ...neutral]) {
+      const author = source.authorUsername.toLowerCase();
+      if (seenAuthors.has(author)) continue;
+      seenAuthors.add(author);
+      recheckTargets.push(source);
+      if (recheckTargets.length === 4) break;
+    }
+  }
   const timelineTargets = provisional ? [provisional, ...needsHistory] : needsHistory;
-  const timelineAuthors = [...new Set(timelineTargets
+  const historyPriority = recheckTargets.filter((source) =>
+    source.authorFollowersCount === null && source.authorUsername.toLowerCase() !== profileAuthor
+  );
+  const preferredTimelines = provisional ? [provisional, ...historyPriority] : historyPriority;
+  const timelineAuthors = [...new Set([...preferredTimelines, ...timelineTargets]
     .map((source) => source.authorUsername.toLowerCase()))]
     .filter((author) => author !== profileAuthor || profileNeedsTimeline)
     .slice(0, remainingSlots - Number(recheckTargets.length > 0));
   const providerUsages: ProviderUsageEvent[] = [];
   const lookupAuthors = new Set<string>();
+  const attemptedStatusIds: string[] = [];
   const observedFollowers = new Map<string, { count: number; observedAt: string }>();
   const freshHistory = new Map<string, { posts: ObservedPost[]; followers: number | null }>();
-  const corroboratedAuthors = new Map<string, {
-    authorCitationUrl: string;
-    authorCorroboration: NonNullable<PerformanceQualification["authorCorroboration"]>;
-  }>();
+  const corroboratedAuthors = new Map<string, AuthorRecheck>();
 
   if (maxLookups && (profileAuthor || timelineAuthors.length || recheckTargets.length) &&
       await assertCollectionAllowed().then(() => true, () => false)) {
@@ -409,7 +443,7 @@ export async function qualifyExceptionalPerformance(
       const ids = [...targetsById.keys()].filter((id) => !removed.has(id));
       const remaining = deadline - Date.now();
       if (!ids.length || remaining < 1_000) return;
-      for (const id of ids) lookupAuthors.add(targetsById.get(id)!.authorUsername.toLowerCase());
+      attemptedStatusIds.push(...ids);
       const started = Date.now();
       try {
         // Pass only IDs so the second retrieval cannot copy the first model's attribution or text.
@@ -427,6 +461,10 @@ export async function qualifyExceptionalPerformance(
           if (citation?.id === target.externalId && (citation.author === null || citation.author === author) &&
               post.authorUsername.toLowerCase() === author && matchedTextChars > 0) {
             corroboratedAuthors.set(target.externalId, {
+              postId: target.externalId,
+              sourceAuthor: author,
+              sourceUrl: target.canonicalUrl,
+              sourceText: target.text,
               authorCitationUrl: post.canonicalUrl,
               authorCorroboration: { nativePostsFetched, matchedTextChars },
             });
@@ -522,7 +560,8 @@ export async function qualifyExceptionalPerformance(
       authorVerification: verifyAuthor(originalTarget) ??
         (confirmed ? "handle_scoped_timeline" as const
           : corroboration ? "exact_id_corroborated" as const : undefined),
-      ...(corroboration ?? {}),
+      authorCitationUrl: corroboration?.authorCitationUrl ?? originalTarget.authorCitationUrl,
+      authorCorroboration: corroboration?.authorCorroboration ?? originalTarget.authorCorroboration,
       authorFollowersCount,
       followerObservation: profile && profile.count === authorFollowersCount
         ? { method: "native_profile_lookup" as const, observedAt: profile.observedAt }
@@ -537,6 +576,7 @@ export async function qualifyExceptionalPerformance(
   });
   return {
     qualified, unqualifiedCount: sources.length - qualified.length, usage: providerUsages,
-    lookupAuthors: [...lookupAuthors], vetoedPostIds, diagnostics,
+    lookupAuthors: [...lookupAuthors], attemptedStatusIds,
+    authorRechecks: [...corroboratedAuthors.values()], vetoedPostIds, diagnostics,
   };
 }

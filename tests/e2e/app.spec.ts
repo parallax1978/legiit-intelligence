@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 
 const postUrl = "https://x.com/example/status/1234567890";
+const lowPerformanceUrl = "https://x.com/example/status/1234567891";
+const observedAt = "2026-12-09T12:00:00Z";
 
 test("the three starting points lead to a topic and research action", async ({ page }) => {
   await page.goto("/");
@@ -36,11 +38,40 @@ test("a useful brief presents evidence, an idea to try, and private follow-up", 
       verifiedSources: [{
         externalId: "1234567890",
         canonicalUrl: postUrl,
+        citationUrl: postUrl,
         authorUsername: "example",
         text: "We replaced our welcome discount with a short product chooser.",
         publishedAt: "2026-12-08T12:00:00Z",
+        metricsObservedAt: observedAt,
         likes: null,
-        impressions: null,
+        impressions: 16_000,
+        relevanceLevel: "central",
+        relevanceScore: 95,
+        satisfiesObjective: true,
+        performanceQualification: {
+          version: 1,
+          method: "absolute_threshold",
+          metric: "views",
+          value: 16_000,
+          observedAt,
+          floor: 10_000,
+          followers: 2_000,
+          postId: "1234567890",
+          authorUsername: "example",
+          authorVerification: "named_citation",
+        },
+      }, {
+        externalId: "1234567891",
+        canonicalUrl: lowPerformanceUrl,
+        citationUrl: lowPerformanceUrl,
+        authorUsername: "example",
+        text: "A welcome offer promotion.",
+        publishedAt: "2026-12-08T12:00:00Z",
+        impressions: 11,
+        likes: null,
+        relevanceLevel: "central",
+        relevanceScore: 95,
+        satisfiesObjective: true,
       }],
       report: {
         evidenceStatus: "grounded",
@@ -55,6 +86,10 @@ test("a useful brief presents evidence, an idea to try, and private follow-up", 
           finding: "Unlinked finding",
           observedEvidence: "This should be hidden",
           sourceUrls: ["https://untrusted.example/"],
+        }, {
+          finding: "Unqualified promotion",
+          observedEvidence: "This should be hidden even though it cites a real post",
+          sourceUrls: [lowPerformanceUrl],
         }],
         contentOpportunities: [{
           proposedTopic: "A two-question product chooser",
@@ -77,8 +112,10 @@ test("a useful brief presents evidence, an idea to try, and private follow-up", 
   await expect(page.getByRole("heading", { name: "Help shoppers choose their first product" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "A two-question product chooser" })).toBeVisible();
   await expect(page.getByText("Unlinked finding")).toHaveCount(0);
+  await expect(page.getByText("Unqualified promotion")).toHaveCount(0);
+  await expect(page.locator(".research-idea").getByText("16,000 views", { exact: true })).toBeVisible();
   await page.locator("summary").filter({ hasText: /^Original posts/ }).click();
-  await expect(page.getByText("Likes unavailable · Views unavailable")).toBeVisible();
+  await expect(page.getByText("Likes unavailable · 16,000 views")).toBeVisible();
   await expect(page.getByLabel("Keep exploring")).toBeVisible();
   await expect(page.getByRole("button", { name: /share/i })).toHaveCount(0);
 });

@@ -3,7 +3,7 @@ import { verifyCronAuthorization } from "@/lib/auth/session";
 import { runBoundedWorkerBatch } from "@/lib/jobs/worker";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 export async function GET(request: Request) {
   if (!verifyCronAuthorization(request)) {

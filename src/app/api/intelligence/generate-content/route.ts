@@ -4,7 +4,7 @@ import { verifyCronAuthorization } from "@/lib/auth/session";
 import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limiter";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { generateOriginalContentFromResearch } from "@/lib/intelligence/content-generator";
-import { isCitedResearchSource } from "@/lib/intelligence/evidence";
+import { isQualifiedPerformanceSource } from "@/lib/intelligence/performance-proof";
 import { loadResearchHistory } from "@/lib/intelligence/research-history";
 import {
   filterActiveResearchSources,
@@ -13,6 +13,7 @@ import {
   researchOwnerFilter,
 } from "@/lib/intelligence/session-access";
 import type {
+  AdaptiveIntelligenceReport,
   ContentOpportunity,
   RelevanceEvaluatedPost,
   UserBusinessContext,
@@ -68,6 +69,7 @@ export async function POST(request: Request) {
   const headers = PRIVATE_RESEARCH_HEADERS;
 
   let verifiedSources: RelevanceEvaluatedPost[] = [];
+  let savedOpportunity: ContentOpportunity | null = null;
   let researchSummary = parsed.data.topicFocus ?? "";
   let businessContext: UserBusinessContext = { ...(parsed.data.businessContext ?? {}) };
 
@@ -115,16 +117,39 @@ export async function POST(request: Request) {
         map.set(s.externalId, s);
       }
     }
-    const citedSources = Array.from(map.values()).filter(isCitedResearchSource);
+    const qualifiedSources = Array.from(map.values()).filter(isQualifiedPerformanceSource);
     try {
-      verifiedSources = await filterActiveResearchSources(db, citedSources);
+      verifiedSources = await filterActiveResearchSources(db, qualifiedSources);
     } catch {
       return NextResponse.json({ error: "Unable to check research sources." }, { status: 503, headers });
+    }
+
+    if (parsed.data.opportunity) {
+      const topic = parsed.data.opportunity.proposedTopic;
+      const requestedUrls = new Set(parsed.data.opportunity.supportingSourceUrls);
+      const activeUrls = new Set(verifiedSources.map((source) => source.canonicalUrl));
+      savedOpportunity = history.turns.slice(-3).reverse().flatMap((turn) =>
+        (turn.report as AdaptiveIntelligenceReport | null)?.contentOpportunities ?? []
+      ).find((idea) =>
+        idea.proposedTopic === topic &&
+        idea.supportingSourceUrls.length > 0 &&
+        idea.supportingSourceUrls.length === requestedUrls.size &&
+        idea.supportingSourceUrls.every((url) => requestedUrls.has(url) && activeUrls.has(url))
+      ) ?? null;
+      if (!savedOpportunity) {
+        return NextResponse.json(
+          { error: "This idea needs new research with qualified performance evidence before drafting." },
+          { status: 422, headers }
+        );
+      }
+      const supportingUrls = new Set(savedOpportunity.supportingSourceUrls);
+      verifiedSources = verifiedSources.filter((source) => supportingUrls.has(source.canonicalUrl));
+      researchSummary = savedOpportunity.supportingResearch;
     }
   }
   if (verifiedSources.length === 0) {
     return NextResponse.json(
-      { error: "Run research with cited sources before drafting." }, { status: 422, headers }
+      { error: "Run research with qualified performance evidence before drafting." }, { status: 422, headers }
     );
   }
 
@@ -150,7 +175,7 @@ export async function POST(request: Request) {
       contentFormat: parsed.data.contentFormat,
       count: parsed.data.count,
       topicFocus: parsed.data.topicFocus,
-      opportunity: (parsed.data.opportunity ?? null) as ContentOpportunity | null,
+      opportunity: savedOpportunity,
       businessContext,
       verifiedSources,
       researchSummary,

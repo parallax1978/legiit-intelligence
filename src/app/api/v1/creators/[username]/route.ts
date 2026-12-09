@@ -37,6 +37,7 @@ export async function GET(
         canonical_url: p.canonical_url,
         outlier_score: p.score?.outlier_score ?? null,
         engagement: p.latest_engagement,
+        performance_qualification: p.performanceQualification ?? null,
       })),
       coverageCaveat: "Sampled English X index only; does not represent all of X.",
       quota: { remaining: quota.remaining, limit: quota.limit },

@@ -31,7 +31,7 @@ export default async function SearchPage({
           Social Research Search
         </h1>
         <p className="mt-1 text-sm text-[#475467] dark:text-[#98A2B3]">
-          Filter real indexed English X posts by metrics, outlier multiples, velocity, and content format—or ask the AI assistant in plain English.
+          Browse indexed X posts by metric and format, or use live research to find verified standout examples.
         </p>
       </div>
 

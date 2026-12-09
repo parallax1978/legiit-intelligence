@@ -1,4 +1,5 @@
 import type { ContentFormat, PlatformSlug, PostType } from "@/lib/supabase/types";
+import type { PerformanceQualification } from "@/lib/intelligence/types";
 
 export interface ProviderRateLimitInfo {
   limit: number | null;
@@ -89,6 +90,7 @@ export interface NormalizedPost {
     endpoint: string;
     fetchedAt: string;
     citationUrl?: string;
+    performanceQualification?: PerformanceQualification;
   };
 }
 
@@ -101,6 +103,17 @@ export interface ProviderSearchOptions {
   fullArchive?: boolean;
   maxTurns?: number;
   timeoutMs?: number;
+  performanceGoal?: "discover" | "smaller_creators";
+}
+
+export interface ProviderTimelineOptions {
+  maxResults?: number;
+  paginationToken?: string;
+  sinceId?: string;
+  startTime?: string;
+  endTime?: string;
+  timeoutMs?: number;
+  anchorPostIds?: string[];
 }
 
 export interface ProviderSearchResult {
@@ -168,7 +181,7 @@ export interface SocialDataProvider {
 
   getUserTimeline(
     externalUserId: string,
-    options?: { maxResults?: number; paginationToken?: string; sinceId?: string }
+    options?: ProviderTimelineOptions
   ): Promise<ProviderTimelineResult>;
 
   batchLookupPosts(externalPostIds: string[], options?: { timeoutMs?: number }): Promise<ProviderBatchPostsResult>;

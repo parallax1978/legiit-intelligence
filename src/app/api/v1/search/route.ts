@@ -65,6 +65,7 @@ export async function GET(request: Request) {
         observed_at: item.latest_metrics_observed_at,
       },
       score: item.score,
+      performance_qualification: item.performanceQualification ?? null,
       topics: item.topics,
     }));
 

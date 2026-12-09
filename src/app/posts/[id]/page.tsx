@@ -2,10 +2,10 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AlertTriangle, ExternalLink } from "lucide-react";
+import { PerformanceEvidenceList, xPostLink } from "@/components/intelligence/performance-evidence";
 import { getPostDetailById } from "@/lib/search/details";
 import {
   formatNullableMetric,
-  formatNullableMultiplier,
   formatNullablePercent,
   formatNullableRate,
   isSafeCanonicalXUrl,
@@ -24,7 +24,7 @@ export async function generateMetadata({
     return { title: "Post Not Found", robots: { index: false, follow: true } };
   }
   return {
-    title: `@${detail.post.author.username} X Post Metrics & Outlier Analysis`,
+    title: `@${detail.post.author.username} X Post Metrics`,
     description: detail.post.text.slice(0, 155),
     alternates: { canonical: `/posts/${detail.post.id}` },
   };
@@ -122,15 +122,12 @@ export default async function PostDetailPage({
 
         <div className="grid grid-cols-2 md:grid-cols-3 gap-4 tabular-nums">
           <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-4">
-            <div className="text-xs text-[#667085] dark:text-[#98A2B3]">Outlier Score</div>
-            <div className="mt-1 text-2xl font-bold text-[#101828] dark:text-white">
-              {formatNullableMultiplier(post.score?.outlier_score)}
-            </div>
-            <div className="mt-1 text-[11px] text-[#667085] dark:text-[#98A2B3]">
-              Basis: {post.score?.outlier_metric_basis ?? "unavailable"} &middot; Mode:{" "}
-              {post.score?.outlier_comparison_mode ?? "insufficient_data"} &middot; Samples:{" "}
-              {post.score?.outlier_sample_size ?? 0}
-            </div>
+            <div className="text-xs text-[#667085] dark:text-[#98A2B3]">Standout Performance</div>
+            {post.performanceQualification && xPostLink(post.canonical_url) ? (
+              <PerformanceEvidenceList sources={[{ href: post.canonical_url, author: post.author.username, performance: post.performanceQualification }]} />
+            ) : (
+              <p className="mt-2 text-sm text-[#475467] dark:text-[#98A2B3]">Insufficient qualifying performance evidence.</p>
+            )}
           </div>
 
           <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-4">

@@ -2,12 +2,13 @@ import "server-only";
 import crypto from "crypto";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getSocialDataProvider } from "@/lib/providers/registry";
-import { ProviderError } from "@/lib/providers/types";
+import { ProviderError, type NormalizedPost, type NormalizedProfile } from "@/lib/providers/types";
 import {
   CollectionGateBlockedError,
   assertCollectionAllowed,
   ingestNormalizedBatch,
   recordProviderUsage,
+  refreshExistingPostMetrics,
   refreshTopicCounts,
   type IngestionBatchSummary,
 } from "@/lib/ingestion/pipeline";
@@ -16,6 +17,7 @@ import { sendOpsAnomalyEmail, sendSavedSearchDigestEmail } from "@/lib/email/mai
 import { executePostSearch } from "@/lib/search/filters";
 import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
 import { filterRelevantDiscoveryPosts, sanitizeXSearchQuery } from "@/lib/intelligence/engine";
+import { qualifyExceptionalPerformance } from "@/lib/intelligence/performance";
 import { claimLiveSearchQuery, completeLiveSearchQuery } from "@/lib/discovery/query-claim";
 
 interface LeasedJob {
@@ -185,6 +187,49 @@ export async function runBoundedWorkerBatch(maxJobs = 5): Promise<WorkerBatchRes
   };
 }
 
+async function qualifyDiscoveryPosts(params: {
+  query: string;
+  posts: NormalizedPost[];
+  profiles: NormalizedProfile[];
+  jobId: string;
+  agentType: string;
+  audience: "any" | "smaller";
+  maxAuthorLookups?: number;
+}) {
+  const relevant = await filterRelevantDiscoveryPosts({
+    query: params.query,
+    posts: params.posts,
+    profiles: params.profiles,
+    jobId: params.jobId,
+  });
+  const result = await qualifyExceptionalPerformance(relevant, {
+    audience: params.audience,
+    maxAuthorLookups: params.maxAuthorLookups,
+  });
+  await Promise.all(result.usage.map((usage) => recordProviderUsage(usage, {
+    jobId: params.jobId,
+    agentType: params.agentType,
+  })));
+
+  const qualifiedById = new Map(result.qualified.map((source) => [
+    source.externalId,
+    source.performanceQualification,
+  ]));
+  const posts = params.posts.flatMap((post) => {
+    const performanceQualification = qualifiedById.get(post.externalId);
+    return performanceQualification
+      ? [{ ...post, provenance: { ...post.provenance, performanceQualification } }]
+      : [];
+  });
+
+  return {
+    posts,
+    relevantCount: relevant.length,
+    qualificationCostUsd: result.usage.reduce((total, item) =>
+      total + (item.actualCostUsd ?? item.estimatedCostUsd), 0),
+  };
+}
+
 async function runDiscoverySearch(
   db: NonNullable<ReturnType<typeof createServiceRoleClient>>,
   params: {
@@ -194,6 +239,7 @@ async function runDiscoverySearch(
     maxResults: number;
     maxTurns: number;
     cooldownHours: number;
+    audience: "any" | "smaller";
     topicId?: string | null;
     sinceId?: string;
   }
@@ -212,6 +258,7 @@ async function runDiscoverySearch(
     sinceId: params.sinceId,
     maxTurns: params.maxTurns,
     timeoutMs: 18_000,
+    performanceGoal: params.audience === "smaller" ? "smaller_creators" : "discover",
   }).catch(async (error: unknown) => {
     await recordProviderUsage(
       {
@@ -243,19 +290,25 @@ async function runDiscoverySearch(
   };
   const usageId = await recordProviderUsage(search.usage, usageOptions);
   let matchedCount = 0;
+  let qualifiedCount = 0;
+  let qualificationCostUsd = 0;
   try {
-    const relevantPosts = await filterRelevantDiscoveryPosts({
+    const qualified = await qualifyDiscoveryPosts({
       query,
       posts: search.posts,
       profiles: search.profiles,
       jobId: params.jobId,
+      agentType: params.agentType,
+      audience: params.audience,
     });
-    matchedCount = relevantPosts.length;
-    if (matchedCount > 0) {
-      const authorIds = new Set(relevantPosts.map((post) => post.authorExternalId));
+    matchedCount = qualified.relevantCount;
+    qualifiedCount = qualified.posts.length;
+    qualificationCostUsd = qualified.qualificationCostUsd;
+    if (qualifiedCount > 0) {
+      const authorIds = new Set(qualified.posts.map((post) => post.authorExternalId));
       ingested = await ingestNormalizedBatch({
         profiles: search.profiles.filter((profile) => authorIds.has(profile.externalId)),
-        posts: relevantPosts,
+        posts: qualified.posts,
         defaultTopicId: params.topicId,
       });
       if (usageId) {
@@ -270,14 +323,14 @@ async function runDiscoverySearch(
     await completeLiveSearchQuery(db, claim, {
       postsFetched: search.posts.length,
       uniqueIngested: ingested.uniqueNewPosts,
-      costUsd: search.usage.estimatedCostUsd,
+      costUsd: search.usage.estimatedCostUsd + qualificationCostUsd,
       cooldownHours: ingested.uniqueNewPosts > 0
         ? params.cooldownHours
         : Math.max(params.cooldownHours, 12),
     });
   }
 
-  return { search, ingested, matchedCount };
+  return { search, ingested, matchedCount, qualifiedCount, qualificationCostUsd };
 }
 
 async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>> {
@@ -300,6 +353,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
       if (!queryText) return { skipped: true, reason: "Empty discovery query" };
 
+      let audience: "any" | "smaller" = "any";
       if (discoveryQueryId) {
         const { data: definition, error } = await db
           .from("discovery_queries")
@@ -310,6 +364,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         if (definition?.status !== "active" || definition.query_variant_type === "user_search_gap") {
           return { skipped: true, reason: "Discovery query is private or no longer active." };
         }
+        if (definition.query_variant_type === "exploration") audience = "smaller";
       }
 
       const discovery = await runDiscoverySearch(db, {
@@ -320,10 +375,11 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         sinceId,
         maxTurns: policy.maxSearchTurns,
         cooldownHours: policy.discoveryCooldownHours,
+        audience,
         topicId,
       });
       if (!discovery) return { skipped: true, reason: "query_ineligible_or_on_cooldown" };
-      const { search: searchRes, ingested, matchedCount } = discovery;
+      const { search: searchRes, ingested, matchedCount, qualifiedCount, qualificationCostUsd } = discovery;
 
       // Update discovery query yield & next schedule window
       if (discoveryQueryId) {
@@ -357,7 +413,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
             yield_score: yieldScore,
             duplication_rate: dupRate,
             estimated_cost_usd:
-              Number(existingDq?.estimated_cost_usd ?? 0) + searchRes.usage.estimatedCostUsd,
+              Number(existingDq?.estimated_cost_usd ?? 0) + searchRes.usage.estimatedCostUsd + qualificationCostUsd,
             last_run_at: new Date().toISOString(),
             next_run_at: new Date(Date.now() + nextDelayHours * 3_600_000).toISOString(),
             updated_at: new Date().toISOString(),
@@ -380,6 +436,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
               max_results: policy.maxResultsPerSearch,
               query_text: queryText,
               topic_id: topicId,
+              performance_audience: audience,
             },
           });
         }
@@ -388,6 +445,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       return {
         fetched: searchRes.posts.length,
         matched: matchedCount,
+        qualified: qualifiedCount,
         uniqueNewPosts: ingested.uniqueNewPosts,
         duplicates: ingested.duplicatePostsUpdated,
         discoveredAuthors: ingested.discoveredAuthorExternalIds.length,
@@ -410,17 +468,22 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         agentType: "background_creator_timeline",
       });
       const profiles = timeline.profile ? [timeline.profile] : [];
-      const relevantPosts = await filterRelevantDiscoveryPosts({
+      const qualified = await qualifyDiscoveryPosts({
         query,
         posts: timeline.posts,
         profiles,
         jobId: job.id,
+        agentType: "background_creator_timeline",
+        audience: job.payload.performance_audience === "smaller" ? "smaller" : "any",
+        // The timeline has already been fetched. Avoid ordering another paid timeline for its own posts.
+        maxAuthorLookups: 0,
       });
-      if (relevantPosts.length === 0) return { externalUserId, uniqueNewPosts: 0 };
+      if (qualified.posts.length === 0) return { externalUserId, uniqueNewPosts: 0 };
 
+      const authorIds = new Set(qualified.posts.map((post) => post.authorExternalId));
       const ingested = await ingestNormalizedBatch({
-        profiles,
-        posts: relevantPosts,
+        profiles: profiles.filter((profile) => authorIds.has(profile.externalId)),
+        posts: qualified.posts,
         defaultTopicId: typeof job.payload.topic_id === "string" ? job.payload.topic_id : null,
       });
       if (usageId) {
@@ -452,22 +515,24 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       for (let i = 0; i < allIds.length; i += 6) {
         const chunk = allIds.slice(i, i + 6);
         const batch = await provider.batchLookupPosts(chunk);
-        const ingested = await ingestNormalizedBatch({
-          profiles: batch.profiles,
-          posts: batch.posts,
-        });
-
-        await recordProviderUsage(batch.usage, {
-          uniqueRecordsIngested: ingested.uniqueNewPosts,
-          duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
+        const requested = new Set(chunk);
+        const usageId = await recordProviderUsage(batch.usage, {
           jobId: job.id,
           agentType: "background_metrics_refresh",
         });
+        const refresh = await refreshExistingPostMetrics(
+          batch.posts.filter((post) => requested.has(post.externalId))
+        );
+        totalRefreshed += refresh.snapshotsInserted;
+        if (usageId && refresh.duplicatePostsUpdated) {
+          await db.from("provider_usage").update({
+            duplicate_records_skipped: refresh.duplicatePostsUpdated,
+          }).eq("id", usageId);
+        }
 
-        totalRefreshed += batch.posts.length;
-
-        // Automatically propagate tombstones for any posts reported deleted/protected
+        // Automatically propagate tombstones for any requested posts reported deleted/protected.
         for (const unavail of batch.unavailablePostIds) {
+          if (!requested.has(unavail.externalId)) continue;
           const { data: ok } = await db.rpc("propagate_post_tombstone", {
             p_platform_slug: "x",
             p_external_id: unavail.externalId,

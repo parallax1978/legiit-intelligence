@@ -5,6 +5,13 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 import { runAutonomousIntelligenceResearch } from "@/lib/intelligence/engine";
 import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
+import {
+  isPerformanceProofForPost,
+  isPerformanceQualification,
+  isQualifiedPerformanceSource,
+  parsePerformancePostLink,
+  PERFORMANCE_QUALIFICATION_VERSION,
+} from "@/lib/intelligence/performance-proof";
 import type { IntelligenceBriefingRecord } from "@/lib/intelligence/types";
 
 interface AgentMission {
@@ -17,6 +24,7 @@ interface BriefingRuntimeState {
   claimId: string;
   lastAttemptAt: number;
   attemptedByType: Record<string, number>;
+  performanceVersion?: number;
 }
 
 const BRIEFING_RUNTIME_KEY = "briefing_runtime_state";
@@ -29,19 +37,19 @@ const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
     briefingType: "trending_now",
     topicSlug: "ai-tools",
     prompt:
-      "What new use cases or sticking points are practitioners reporting about AI tools and business automation on X this week? Cite at least two independent authors per recurring finding and explain a practical next step.",
+      "What AI tools or automation use cases are earning an unusually strong response on X this week? Look for smaller practitioners with evidence of outperformance. Cite at least two independent authors per recurring finding and explain a practical next step.",
   },
   {
     briefingType: "content_opportunities",
     topicSlug: "seo",
     prompt:
-      "What should I create about SEO today? Find a recurring SEO or AI search problem from recent posts on X. Cite at least two independent authors in the finding and suggest a specific topic a marketer could publish about.",
+      "What should I create about SEO today? Find a recurring SEO or AI search problem from recent posts earning an unusually strong response on X. Cite at least two independent authors in the finding and suggest a specific topic a marketer could publish about.",
   },
   {
     briefingType: "controversial_discussions",
     topicSlug: "founders",
     prompt:
-      "What practical decisions are entrepreneurs, agency owners, and creators disagreeing about on X this week? Cite independent authors on different sides of the debate and show what a business owner can learn from their disagreement.",
+      "What practical decisions are entrepreneurs, agency owners, and creators disagreeing about in unusually high-performing X posts this week? Cite independent authors on different sides of the debate and show what a business owner can learn from their disagreement.",
   },
 ];
 
@@ -53,9 +61,43 @@ function isConvergentFinding(finding: unknown, authorByUrl: ReadonlyMap<string, 
   const authors = new Set<string>();
   for (const url of finding.sourceUrls) {
     const author = typeof url === "string" ? authorByUrl.get(url) : undefined;
-    if (author) authors.add(author);
+    if (!author) return false;
+    authors.add(author);
   }
   return authors.size >= 2;
+}
+
+function validFindingCitations<T extends { sourceUrls: string[] }>(
+  findings: T[] | undefined,
+  sourceUrls: ReadonlySet<string>,
+): T[] {
+  return (findings ?? []).filter((finding) =>
+    finding.sourceUrls.length > 0 && finding.sourceUrls.every((url) => sourceUrls.has(url))
+  );
+}
+
+interface BriefingEvidenceLinks {
+  sources: string[];
+  comparators: string[];
+}
+
+interface IndexedSourceState {
+  canonicalUrl: string;
+  active: boolean;
+}
+
+function evidenceIsAvailable(
+  links: BriefingEvidenceLinks,
+  indexedStates: ReadonlyMap<string, IndexedSourceState>,
+): boolean {
+  return links.sources.every((url) => {
+    const link = parsePerformancePostLink(url);
+    const indexed = link && indexedStates.get(link.id);
+    return indexed && indexed.active && indexed.canonicalUrl === url;
+  }) && links.comparators.every((url) => {
+    const link = parsePerformancePostLink(url);
+    return link && indexedStates.get(link.id)?.active !== false;
+  });
 }
 
 export async function runSingleIntelligenceAgentMission(
@@ -80,17 +122,20 @@ export async function runSingleIntelligenceAgentMission(
     agentType: `agent_${mission.briefingType}`,
   });
 
-  const sourcesByUrl = new Map(result.verifiedSources.map((source) => [source.canonicalUrl, source]));
+  const qualified = result.verifiedSources.filter(isQualifiedPerformanceSource);
+  const sourcesByUrl = new Map(qualified.map((source) => [source.canonicalUrl, source]));
+  const sourceUrls = new Set(sourcesByUrl.keys());
+  const findings = validFindingCitations(result.report.keyDiscoveries, sourceUrls);
   const authorByUrl = new Map([...sourcesByUrl.values()].map((source) =>
     [source.canonicalUrl, source.authorUsername.toLowerCase()]
   ));
   const authors = new Set(authorByUrl.values());
-  const convergentFinding = result.report.keyDiscoveries.find((finding) =>
+  const convergentFinding = findings.find((finding) =>
     isConvergentFinding(finding, authorByUrl)
   );
   const summary = {
     briefingType: mission.briefingType,
-    verifiedSources: result.verifiedSources.length,
+    verifiedSources: qualified.length,
     discoveredCreators: result.discoveredCreators.length,
     costUsd: result.xaiCostUsd,
   };
@@ -98,8 +143,12 @@ export async function runSingleIntelligenceAgentMission(
     return { ...summary, briefingId: null, skipReason: "insufficient_evidence" };
   }
 
-  const activeUrls = await getActiveSourceUrls(db, [...sourcesByUrl.keys()]);
-  if (activeUrls.size !== sourcesByUrl.size) {
+  const comparators = qualified.flatMap((source) =>
+    source.performanceQualification.comparator?.sourceUrls ?? []
+  );
+  const links = { sources: [...sourceUrls], comparators };
+  const indexedStates = await getSourceIndexStates(db, [...links.sources, ...links.comparators]);
+  if (!evidenceIsAvailable(links, indexedStates)) {
     return { ...summary, briefingId: null, skipReason: "sources_not_indexed" };
   }
 
@@ -109,7 +158,11 @@ export async function runSingleIntelligenceAgentMission(
     excerpt: s.text.slice(0, 220),
     impressions: s.impressions,
     likes: s.likes,
+    reposts: s.reposts,
     publishedAt: s.publishedAt,
+    metricsObservedAt: s.metricsObservedAt,
+    citationUrl: s.citationUrl,
+    performanceQualification: s.performanceQualification,
   }));
 
   const generatedAt = new Date().toISOString();
@@ -124,14 +177,20 @@ export async function runSingleIntelligenceAgentMission(
       structured_findings: {
         evidenceStatus: result.report.evidenceStatus,
         evidenceNote: result.report.evidenceNote,
-        keyDiscoveries: result.report.keyDiscoveries,
-        emergingTopics: result.report.emergingTopics ?? [],
-        recurringNarratives: result.report.recurringNarratives ?? [],
-        winningHooks: result.report.winningHooks ?? [],
-        controversialOpinions: result.report.controversialOpinions ?? [],
-        audienceFrustrations: result.report.audienceFrustrations ?? [],
-        contentOpportunities: result.report.contentOpportunities,
-        notableCreators: result.report.notableCreators ?? [],
+        performanceVersion: PERFORMANCE_QUALIFICATION_VERSION,
+        keyDiscoveries: findings,
+        emergingTopics: validFindingCitations(result.report.emergingTopics, sourceUrls),
+        recurringNarratives: validFindingCitations(result.report.recurringNarratives, sourceUrls),
+        winningHooks: validFindingCitations(result.report.winningHooks, sourceUrls),
+        controversialOpinions: validFindingCitations(result.report.controversialOpinions, sourceUrls),
+        audienceFrustrations: validFindingCitations(result.report.audienceFrustrations, sourceUrls),
+        contentOpportunities: (result.report.contentOpportunities ?? []).filter((opportunity) =>
+          opportunity.supportingSourceUrls.length > 0 &&
+          opportunity.supportingSourceUrls.every((url) => sourceUrls.has(url))
+        ),
+        notableCreators: (result.report.notableCreators ?? []).filter((creator) =>
+          authors.has(creator.username.toLowerCase())
+        ),
         followUpSuggestions: result.report.followUpSuggestions,
         rejectedIrrelevantCount: result.rejectedIrrelevantCount,
         refinedSearchPerformed: result.refinedSearchPerformed,
@@ -202,7 +261,9 @@ export async function runAutonomousAgentCycle(
     throw new Error("Could not read the briefing schedule.");
   }
   const runtime = runtimeRow?.value as BriefingRuntimeState | undefined;
-  const attemptedByType = runtime?.attemptedByType ?? {};
+  const attemptedByType = runtime?.performanceVersion === PERFORMANCE_QUALIFICATION_VERSION
+    ? runtime.attemptedByType
+    : {};
 
   const lastRunByType = new Map<string, { id: string; generatedAtMs: number }>();
   for (const row of existing) {
@@ -256,6 +317,7 @@ export async function runAutonomousAgentCycle(
     claimId: randomUUID(),
     lastAttemptAt: now,
     attemptedByType: { ...attemptedByType, [mission.briefingType]: now },
+    performanceVersion: PERFORMANCE_QUALIFICATION_VERSION,
   };
   const claim = runtime
     ? db
@@ -296,21 +358,35 @@ export async function runAutonomousAgentCycle(
   };
 }
 
-async function getActiveSourceUrls(db: SupabaseClient, links: string[]): Promise<Set<string>> {
-  if (!links.length) return new Set();
+async function getSourceIndexStates(
+  db: SupabaseClient,
+  links: string[],
+): Promise<Map<string, IndexedSourceState>> {
+  // Match on status ID so an alias cannot hide a known deletion or protected author.
+  const ids = [...new Set(links.flatMap((url) => {
+    const link = parsePerformancePostLink(url);
+    return link ? [link.id] : [];
+  }))];
+  const indexedStates = new Map<string, IndexedSourceState>();
 
-  const active = new Set<string>();
-  // Bound the size of each PostgREST query URL.
-  for (let start = 0; start < links.length; start += 40) {
+  for (let start = 0; start < ids.length; start += 40) {
     const { data, error } = await db
       .from("posts")
-      .select("canonical_url")
-      .eq("deletion_state", "active")
-      .in("canonical_url", links.slice(start, start + 40));
+      .select("external_id, canonical_url, deletion_state, profiles!posts_author_profile_id_fkey(is_protected, deletion_state), platforms!inner(slug)")
+      .eq("platforms.slug", "x")
+      .in("external_id", ids.slice(start, start + 40));
     if (error) throw new Error("Could not verify briefing sources against indexed posts.");
-    for (const row of data ?? []) active.add(row.canonical_url);
+    for (const row of data ?? []) {
+      const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+      indexedStates.set(row.external_id, {
+        canonicalUrl: row.canonical_url,
+        active: row.deletion_state === "active" &&
+          profile?.deletion_state === "active" && profile.is_protected === false,
+      });
+    }
   }
-  return active;
+
+  return indexedStates;
 }
 
 async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | null) {
@@ -321,19 +397,28 @@ async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | nu
     )
     .eq("is_active", true)
     .eq("structured_findings->>evidenceStatus", "grounded")
+    .eq("structured_findings->>performanceVersion", String(PERFORMANCE_QUALIFICATION_VERSION))
     .gte("generated_at", new Date(Date.now() - BRIEFING_MAX_AGE_MS).toISOString())
     .or(userId ? `user_id.is.null,user_id.eq.${userId}` : "user_id.is.null")
     .order("generated_at", { ascending: false })
     .limit(24);
   if (error) throw new Error("Could not read current intelligence briefings.");
 
-  const linksById = new Map<string, string[]>();
+  const linksById = new Map<string, BriefingEvidenceLinks>();
   for (const row of data ?? []) {
     const sources = Array.isArray(row.supporting_sources) ? row.supporting_sources : [];
     const authorByUrl = new Map<string, string>();
+    const comparators: string[] = [];
     for (const source of sources) {
-      if (typeof source?.canonicalUrl === "string" && typeof source?.authorUsername === "string") {
+      if (typeof source?.canonicalUrl !== "string" || typeof source?.authorUsername !== "string") continue;
+      const proof = source.performanceQualification;
+      if (isPerformanceQualification(proof) && isPerformanceProofForPost({
+        ...source,
+        qualification: proof,
+        observedAt: source.metricsObservedAt,
+      })) {
         authorByUrl.set(source.canonicalUrl, source.authorUsername.toLowerCase());
+        comparators.push(...(proof.comparator?.sourceUrls ?? []));
       }
     }
     const authors = new Set(authorByUrl.values());
@@ -345,13 +430,16 @@ async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | nu
       finding.finding === row.executive_summary && isConvergentFinding(finding, authorByUrl)
     );
     if (authorByUrl.size === sources.length && authors.size >= MINIMUM_BRIEFING_AUTHORS && citedSummary) {
-      linksById.set(row.id, [...authorByUrl.keys()]);
+      linksById.set(row.id, { sources: [...authorByUrl.keys()], comparators });
     }
   }
 
-  const links = [...new Set([...linksById.values()].flat())];
-  const activeUrls = await getActiveSourceUrls(db, links);
-  return (data ?? []).filter((row) => linksById.get(row.id)?.every((link) => activeUrls.has(link)));
+  const links = [...linksById.values()].flatMap((item) => [...item.sources, ...item.comparators]);
+  const indexedStates = await getSourceIndexStates(db, links);
+  return (data ?? []).filter((row) => {
+    const evidence = linksById.get(row.id);
+    return evidence && evidenceIsAvailable(evidence, indexedStates);
+  });
 }
 
 export async function getActiveHomepageBriefings(

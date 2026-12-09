@@ -4,14 +4,15 @@ import { Share2, Trophy } from "lucide-react";
 import { getPublicNicheLeaderboard } from "@/lib/search/details";
 import { getTopicsCatalog } from "@/lib/search/filters";
 import { EmptyStatePanel } from "@/components/search/empty-state-panel";
-import { formatNullableMetric, formatNullableMultiplier } from "@/lib/utils";
+import { formatNullableMetric } from "@/lib/utils";
+import { PerformanceEvidenceList } from "@/components/intelligence/performance-evidence";
 
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "Public Niche Leaderboards",
   description:
-    "Discover top breakout X creators by topic based on verified outlier scores and indexed engagement.",
+    "Compare creators with verified standout X posts by topic.",
   alternates: { canonical: "/leaderboards" },
 };
 
@@ -34,7 +35,7 @@ export default async function LeaderboardsPage({
             <Trophy className="h-4 w-4" /> Public Niche Leaderboards
           </div>
           <h1 className="mt-1 text-2xl sm:text-3xl font-bold text-[#101828] dark:text-white">
-            Top Performing English X Creators
+            Creators with Verified Standout Posts
           </h1>
           <p className="mt-1 text-sm text-[#475467] dark:text-[#98A2B3]">
             {leaderboard.coverageCaveat}
@@ -73,9 +74,9 @@ export default async function LeaderboardsPage({
                   <th className="py-3 px-4">Rank</th>
                   <th className="py-3 px-4">Creator</th>
                   <th className="py-3 px-4">Followers</th>
-                  <th className="py-3 px-4">Indexed Posts</th>
-                  <th className="py-3 px-4">Best Outlier</th>
-                  <th className="py-3 px-4">Total Engagement</th>
+                  <th className="py-3 px-4">Qualified Posts</th>
+                  <th className="py-3 px-4">Supporting Performance</th>
+                  <th className="py-3 px-4">Engagement on Qualified Posts</th>
                   <th className="py-3 px-4">Share Card</th>
                 </tr>
               </thead>
@@ -95,7 +96,7 @@ export default async function LeaderboardsPage({
                     <td className="py-3.5 px-4">{formatNullableMetric(entry.followersCount)}</td>
                     <td className="py-3.5 px-4">{entry.indexedPostsCount}</td>
                     <td className="py-3.5 px-4 font-semibold text-[#8A12DC] dark:text-[#F472C4]">
-                      {formatNullableMultiplier(entry.bestOutlierScore)}
+                      <PerformanceEvidenceList sources={[{ href: entry.bestPost.url, author: entry.username, performance: entry.bestPost.proof }]} />
                     </td>
                     <td className="py-3.5 px-4">{formatNullableMetric(entry.totalEngagement)}</td>
                     <td className="py-3.5 px-4">
@@ -117,7 +118,7 @@ export default async function LeaderboardsPage({
       ) : (
         <EmptyStatePanel
           reason="pending_collection"
-          message="Leaderboards populate automatically as real English X posts and creators are collected."
+          message="No creator in this topic has a qualifying indexed post yet."
         />
       )}
     </div>

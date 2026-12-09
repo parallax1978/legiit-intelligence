@@ -9,34 +9,19 @@ import type {
   UserBusinessContext,
 } from "@/lib/intelligence/types";
 
-export function xPostLink(value: string): string | null {
-  try {
-    const url = new URL(value);
-    if (url.protocol === "https:" && url.hostname === "x.com" && !url.username && !url.password &&
-        /^\/(?:[A-Za-z0-9_]+\/status|i\/web\/status)\/\d+\/?$/.test(url.pathname)) {
-      return `https://x.com${url.pathname}`;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
+import { isQualifiedPerformanceSource } from "@/lib/intelligence/performance-proof";
+import { PerformanceEvidenceList, xPostLink, type PerformanceSource } from "@/components/intelligence/performance-evidence";
 
-function linkedSources(urls: string[], verified: Map<string, string>) {
+function linkedSources(urls: string[], verified: ReadonlyMap<string, PerformanceSource>) {
   return Array.from(new Set(urls.map(xPostLink)))
-    .flatMap((href) => href && verified.has(href) ? [{ href, author: verified.get(href)! }] : []);
+    .flatMap((href) => {
+      const source = href ? verified.get(href) : undefined;
+      return source ? [source] : [];
+    });
 }
 
-function EvidenceLinks({ urls, verified }: { urls: string[]; verified: Map<string, string> }) {
-  const links = linkedSources(urls, verified);
-  if (!links.length) return null;
-  return (
-    <ul className="research-source-links" aria-label="Supporting posts">
-      {links.map(({ href, author }) => (
-        <li key={href}><a href={href} target="_blank" rel="noreferrer">@{author} <ArrowUpRight size={13} aria-hidden="true" /></a></li>
-      ))}
-    </ul>
-  );
+function EvidenceLinks({ urls, verified }: { urls: string[]; verified: ReadonlyMap<string, PerformanceSource> }) {
+  return <PerformanceEvidenceList sources={linkedSources(urls, verified)} />;
 }
 
 function sourceDate(value: string | null) {
@@ -62,9 +47,15 @@ export function IntelligenceReportView({ turn, businessContext }: ReportViewProp
     const href = xPostLink(source.canonicalUrl);
     return href ? [{ ...source, href }] : [];
   });
-  const verified = new Map(sources.map((source) => [source.href, source.authorUsername]));
-  const hasEvidence = report.evidenceStatus === "grounded" ||
-    (report.evidenceStatus === undefined && sources.length > 0);
+  const qualifiedSources = sources.flatMap((source) => isQualifiedPerformanceSource(source) ? [source] : []);
+  const verified = new Map<string, PerformanceSource>(qualifiedSources.map((source) => [
+    source.href,
+    { href: source.href, author: source.authorUsername, performance: source.performanceQualification },
+  ]));
+  const hasEvidence = report.evidenceStatus === "grounded" && qualifiedSources.length > 0;
+  const olderReport = !hasEvidence && (report.evidenceStatus === "grounded" ||
+    (report.evidenceStatus === undefined && sources.length > 0));
+  const qualifiedDrafts = drafts.filter((piece) => linkedSources(piece.inspiredBySourceUrls, verified).length);
   const findings = (report.keyDiscoveries ?? []).filter((entry) => linkedSources(entry.sourceUrls, verified).length);
   const topics = (report.emergingTopics ?? []).filter((entry) => linkedSources(entry.sourceUrls, verified).length);
   const hooks = (report.winningHooks ?? []).filter((entry) => linkedSources(entry.sourceUrls, verified).length);
@@ -112,12 +103,12 @@ export function IntelligenceReportView({ turn, businessContext }: ReportViewProp
     <article className="research-report" aria-label={`Research brief ${turn.turnIndex}`}>
       <header className="research-report-header">
         <p className="research-report-question">{turn.userPrompt}</p>
-        <h2>{report.headline || "Your research brief"}</h2>
-        <p>{report.executiveSummary}</p>
-        {!hasEvidence && report.evidenceNote && report.evidenceNote !== report.executiveSummary && (
+        <h2>{olderReport ? "Earlier research" : report.headline || "Your research brief"}</h2>
+        <p>{olderReport ? "Run new research to see which posts meet the current performance standard." : report.executiveSummary}</p>
+        {!hasEvidence && !olderReport && report.evidenceNote && report.evidenceNote !== report.executiveSummary && (
           <p className="research-muted">{report.evidenceNote}</p>
         )}
-        {!!sources.length && <p className="research-report-scope"><BookOpen size={15} /> {sources.length} {sources.length === 1 ? "source" : "sources"} on X</p>}
+        {!!qualifiedSources.length && <p className="research-report-scope"><BookOpen size={15} /> {qualifiedSources.length} {qualifiedSources.length === 1 ? "post" : "posts"} met the performance standard</p>}
       </header>
 
       {hasEvidence && (
@@ -208,11 +199,11 @@ export function IntelligenceReportView({ turn, businessContext }: ReportViewProp
               </div>
             </section>
           )}
-          {!!drafts.length && (
+          {!!qualifiedDrafts.length && (
             <section className="research-report-section">
               <h3>Drafts to make your own</h3>
               <div className="research-findings">
-                {drafts.map((piece, index) => (
+                {qualifiedDrafts.map((piece, index) => (
                   <div key={index} className="research-finding">
                     <h4>{piece.title}</h4>
                     <p><strong>{piece.hook}</strong></p>

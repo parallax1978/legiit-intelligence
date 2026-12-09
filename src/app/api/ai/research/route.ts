@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUserProfile } from "@/lib/auth/session";
-import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limiter";
-import { runGroundedResearchAssistant } from "@/lib/ai/client";
-import { getTopicsCatalog } from "@/lib/search/filters";
+import { POST as runLiveResearch } from "@/app/api/intelligence/research/route";
+import type { ResearchTurnResult } from "@/lib/intelligence/types";
+import { isQualifiedPerformanceSource } from "@/lib/intelligence/performance-proof";
 
-export const maxDuration = 60;
+export const maxDuration = 90;
 
 const BodySchema = z.object({
   prompt: z.string().min(3).max(500),
@@ -27,40 +26,64 @@ export async function POST(request: Request) {
     );
   }
 
-  const user = await getCurrentUserProfile();
-  const quota = await checkAndConsumeQuota({
-    subjectKey: user ? `user:${user.id}` : buildPublicSubjectKey(request),
-    quotaType: "ai_research",
-    limit: user ? user.daily_ai_quota + Math.floor(user.research_allowance_bonus / 5) : 5,
+  // Reuse the primary route's private history, authentication and shared quota.
+  const headers = new Headers(request.headers);
+  headers.delete("content-length");
+  const response = await runLiveResearch(new Request(request.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(parsed.data),
+  }));
+  if (!response.ok) return response;
+
+  const result: ResearchTurnResult & { quota: unknown } = await response.json();
+  const grounded = result.report.evidenceStatus === "grounded";
+  const citations = (grounded ? result.verifiedSources : []).flatMap((source) => {
+    if (!isQualifiedPerformanceSource(source)) return [];
+    const proof = source.performanceQualification;
+    return [{
+      postId: source.externalId,
+      externalId: source.externalId,
+      authorUsername: source.authorUsername,
+      canonicalUrl: source.canonicalUrl,
+      excerpt: source.text.slice(0, 180),
+      outlierScore: proof.comparator?.multiple ?? null,
+      engagement: source.engagementTotal,
+      performanceQualification: proof,
+    }];
+  });
+  const byUrl = new Map(citations.map((source) => [source.canonicalUrl, source]));
+  const findings = grounded ? [
+    ...result.report.keyDiscoveries.map((item) => ({ text: item.finding, urls: item.sourceUrls })),
+    ...result.report.contentOpportunities.map((item) => ({
+      text: item.suggestedHook ? `${item.proposedTopic} — ${item.suggestedHook}` : item.proposedTopic,
+      urls: item.supportingSourceUrls,
+    })),
+    ...(result.report.winningHooks ?? []).map((item) => ({
+      text: `${item.hookPattern} — ${item.exampleAngle}`,
+      urls: item.sourceUrls,
+    })),
+  ] : [];
+  const findingEvidence = findings.flatMap(({ text, urls }) => {
+    const sources = urls.flatMap((url) => {
+      const item = byUrl.get(url);
+      return item ? [item] : [];
+    });
+    return sources.length ? [{ text, sources }] : [];
   });
 
-  if (!quota.allowed) {
-    return NextResponse.json(
-      {
-        error:
-          "Daily AI research allowance reached. Sign in or invite teammates for higher free research allowances.",
-        quota,
-      },
-      { status: 429 }
-    );
-  }
-
-  try {
-    const topics = await getTopicsCatalog();
-    const result = await runGroundedResearchAssistant({
-      prompt: parsed.data.prompt,
-      availableTopicSlugs: topics.map((t) => t.slug),
-    });
-    return NextResponse.json({ ...result, quota });
-  } catch (err) {
-    return NextResponse.json(
-      {
-        error:
-          err instanceof Error
-            ? err.message
-            : "Grounded research assistant encountered an upstream error.",
-      },
-      { status: 502 }
-    );
-  }
+  return NextResponse.json({
+    status: grounded ? "ok" : result.report.evidenceStatus === "unavailable" ? "unavailable" : "no_records",
+    naturalLanguagePrompt: parsed.data.prompt,
+    filterRationale: "",
+    summary: result.report.executiveSummary,
+    keyFindings: findingEvidence.map(({ text }) => text),
+    findingEvidence,
+    caveats: [result.report.evidenceNote].filter(Boolean),
+    citations,
+    totalMatchedEstimate: citations.length,
+    emptyReason: grounded ? "ok" : "insufficient_coverage",
+    modelUsed: result.modelUsed,
+    quota: result.quota,
+  }, { headers: response.headers });
 }

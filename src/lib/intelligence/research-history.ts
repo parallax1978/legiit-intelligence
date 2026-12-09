@@ -10,7 +10,17 @@ function getSourceIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((source) => {
     const id = source?.externalId;
-    return typeof id === "string" && /^\d{5,25}$/.test(id) ? [id] : [];
+    const ids = typeof id === "string" && /^\d{5,25}$/.test(id) ? [id] : [];
+    const comparatorLinks = source?.performanceQualification?.comparator?.sourceUrls;
+    if (Array.isArray(comparatorLinks)) {
+      for (const link of comparatorLinks) {
+        const match = typeof link === "string"
+          ? /^https:\/\/x\.com\/(?:[A-Za-z0-9_]+|i\/web)\/status\/(\d{5,25})$/.exec(link)
+          : null;
+        if (match?.[1]) ids.push(match[1]);
+      }
+    }
+    return ids;
   });
 }
 

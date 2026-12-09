@@ -67,6 +67,7 @@ export interface CandidateSourcePost {
   bookmarks: number | null;
   engagementTotal: number | null;
   outlierScore: number | null;
+  metricsObservedAt?: string;
   origin: "database_reused" | "live_x_search";
   queryOrigin: string;
   citationUrl?: string;
@@ -77,6 +78,44 @@ export interface RelevanceEvaluatedPost extends CandidateSourcePost {
   relevanceScore: number;
   satisfiesObjective: boolean;
   relevanceReason: string;
+  performanceQualification?: PerformanceQualification;
+}
+
+export type PerformanceMetric = "views" | "likes" | "reposts";
+
+interface PerformanceObservationProof {
+  version: 1;
+  metric: PerformanceMetric;
+  value: number;
+  observedAt: string;
+  floor: number;
+  authorUsername: string;
+  authorVerification: "named_citation" | "handle_scoped_timeline";
+  postId: string;
+}
+
+export type PerformanceQualification = PerformanceObservationProof & (
+  | {
+      method: "creator_baseline";
+      followers: number | null;
+      comparator: {
+        median: number;
+        multiple: number;
+        sampleSize: number;
+        sourceUrls: string[];
+        minAgeHours: number;
+        maxAgeHours: number;
+      };
+    }
+  | {
+      method: "absolute_threshold";
+      followers: number;
+      comparator?: never;
+    }
+);
+
+export interface QualifiedPerformanceSource extends RelevanceEvaluatedPost {
+  performanceQualification: PerformanceQualification;
 }
 
 export interface SearchRoundLog {
@@ -231,7 +270,11 @@ export interface IntelligenceBriefingRecord {
     excerpt: string;
     impressions: number | null;
     likes: number | null;
+    reposts?: number | null;
     publishedAt: string;
+    metricsObservedAt?: string;
+    citationUrl?: string;
+    performanceQualification?: PerformanceQualification;
   }>;
   confidence_note: string;
   generated_at: string;

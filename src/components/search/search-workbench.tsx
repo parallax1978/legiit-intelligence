@@ -11,6 +11,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { PostCard } from "@/components/posts/post-card";
+import { PerformanceEvidenceList, xPostLink } from "@/components/intelligence/performance-evidence";
+import type { PerformanceQualification } from "@/lib/intelligence/types";
 import { EmptyStatePanel } from "@/components/search/empty-state-panel";
 import type {
   EmptyStateReason,
@@ -27,11 +29,14 @@ const PLATFORMS: Array<{ slug: PlatformSlug; label: string; active: boolean }> =
   { slug: "youtube", label: "YouTube · In Dev", active: false },
 ];
 
+type ResearchEvidence = { authorUsername: string; canonicalUrl: string; performanceQualification: PerformanceQualification };
+
 interface AiResearchState {
   status: string;
   summary: string;
   filterRationale: string;
   keyFindings: string[];
+  findingEvidence?: Array<{ text: string; sources: ResearchEvidence[] }>;
   caveats: string[];
   citations: Array<{
     postId: string;
@@ -39,6 +44,7 @@ interface AiResearchState {
     canonicalUrl: string;
     excerpt: string;
     outlierScore: number | null;
+    performanceQualification?: PerformanceQualification;
   }>;
 }
 
@@ -280,7 +286,7 @@ export function SearchWorkbench({
               className="rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] px-3 py-2.5 text-sm text-[#101828] dark:text-white"
             >
               <option value="recent_desc">Most Recent</option>
-              <option value="outlier_desc">Highest Outlier Score</option>
+              <option value="outlier_desc">Qualified Standouts by Relative Performance</option>
               <option value="velocity_desc">Fastest Velocity</option>
               <option value="acceleration_desc">Highest Acceleration</option>
               <option value="engagement_desc">Most Engagement</option>
@@ -475,7 +481,7 @@ export function SearchWorkbench({
               </label>
 
               <label className="space-y-1">
-                <span className="text-[#475467] dark:text-[#98A2B3]">Min Outlier (x)</span>
+                <span className="text-[#475467] dark:text-[#98A2B3]">Min Verified Baseline Multiple (×)</span>
                 <input
                   type="number"
                   step="0.1"
@@ -534,7 +540,7 @@ export function SearchWorkbench({
               type="text"
               value={aiPrompt}
               onChange={(e) => setAiPrompt(e.target.value)}
-              placeholder="Ask in plain English: e.g., Find breakout SEO posts from creators under 25k followers with high outlier scores"
+              placeholder="Find SEO posts where a smaller creator outperformed their usual results"
               className="flex-1 rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] px-4 py-2.5 text-sm text-[#101828] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#8A12DC]"
             />
             <button
@@ -545,11 +551,11 @@ export function SearchWorkbench({
               className="inline-flex items-center justify-center gap-2 rounded-xl brand-gradient px-5 py-2.5 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60 cursor-pointer"
             >
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              Analyze Indexed Data
+              Research Live X Posts
             </button>
           </div>
           <p className="text-xs text-[#667085] dark:text-[#98A2B3]">
-            Translates your question into validated read-only database filters and cites only real indexed X records. Never fabricates sources.
+            Grok finds public X posts and checks the evidence for exceptional performance before recommending an example.
           </p>
 
           {aiResult && (
@@ -562,10 +568,16 @@ export function SearchWorkbench({
                   Filter rationale: {aiResult.filterRationale}
                 </p>
               )}
-              {aiResult.keyFindings.length > 0 && (
-                <ul className="list-disc pl-5 space-y-1 text-sm text-[#344054] dark:text-[#D0D5DD]">
-                  {aiResult.keyFindings.map((f, idx) => (
-                    <li key={idx}>{f}</li>
+              {aiResult.findingEvidence && aiResult.findingEvidence.length > 0 && (
+                <ul className="list-disc pl-5 space-y-3 text-sm text-[#344054] dark:text-[#D0D5DD]">
+                  {aiResult.findingEvidence.map((finding, idx) => (
+                    <li key={idx}>
+                      <p>{finding.text}</p>
+                      <PerformanceEvidenceList sources={finding.sources.flatMap((source) => {
+                        const href = xPostLink(source.canonicalUrl);
+                        return href ? [{ href, author: source.authorUsername, performance: source.performanceQualification }] : [];
+                      })} />
+                    </li>
                   ))}
                 </ul>
               )}
@@ -610,7 +622,7 @@ export function SearchWorkbench({
       )}
 
       {/* Results list or honest empty state */}
-      {items.length > 0 ? (
+      {mode === "search" && (items.length > 0 ? (
         <div className="space-y-4">
           {items.map((post) => (
             <PostCard key={post.id} post={post} />
@@ -636,7 +648,7 @@ export function SearchWorkbench({
             "No indexed English posts matched this query yet."
           }
         />
-      )}
+      ))}
     </div>
   );
 }

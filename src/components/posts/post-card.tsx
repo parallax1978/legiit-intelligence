@@ -8,12 +8,11 @@ import {
   Bookmark,
   Check,
   ExternalLink,
-  TrendingUp,
 } from "lucide-react";
+import { PerformanceEvidenceList, xPostLink } from "@/components/intelligence/performance-evidence";
 import type { IndexedPostItem } from "@/lib/supabase/types";
 import {
   formatNullableMetric,
-  formatNullableMultiplier,
   formatNullableRate,
   formatRelativeTime,
   isSafeCanonicalXUrl,
@@ -41,9 +40,8 @@ export function PostCard({ post }: { post: IndexedPostItem }) {
     }
   };
 
-  const outlier = post.score?.outlier_score ?? null;
-  const outlierMode = post.score?.outlier_comparison_mode ?? "insufficient_data";
-  const outlierBasis = post.score?.outlier_metric_basis ?? "unavailable";
+  const proof = post.performanceQualification;
+  const evidenceUrl = xPostLink(post.canonical_url);
 
   return (
     <article className="surface-card rounded-xl p-5 transition-shadow hover:shadow-md flex flex-col gap-4">
@@ -89,32 +87,16 @@ export function PostCard({ post }: { post: IndexedPostItem }) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {outlier !== null ? (
-            <div
-              className="inline-flex items-center gap-1 rounded-lg brand-gradient px-2.5 py-1 text-xs font-semibold text-white tabular-nums"
-              title={`Basis: ${outlierBasis} | Mode: ${outlierMode} | Samples: ${post.score?.outlier_sample_size ?? 0}`}
-            >
-              <TrendingUp className="h-3.5 w-3.5" />
-              {formatNullableMultiplier(outlier)}
-              {outlierMode === "provisional_lifetime" && (
-                <span className="opacity-85 font-normal ml-0.5">(prov.)</span>
-              )}
-            </div>
-          ) : (
-            <span
-              className="inline-flex items-center rounded-lg border border-[#E4E7EC] dark:border-[#344054] px-2.5 py-1 text-xs text-[#667085] dark:text-[#98A2B3]"
-              title="Requires at least 10 comparable same-author posts of the same format"
-            >
-              Outlier: Insufficient data
-            </span>
-          )}
-        </div>
+
       </div>
 
       <p className="text-sm leading-relaxed text-[#101828] dark:text-[#F2F4F7] whitespace-pre-line break-words">
         {post.text}
       </p>
+
+      {proof && evidenceUrl && (
+        <PerformanceEvidenceList sources={[{ href: evidenceUrl, author: post.author.username, performance: proof }]} />
+      )}
 
       <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 rounded-lg bg-[#F8F9FC] dark:bg-[#0B111E] p-3 text-xs tabular-nums">
         <div>

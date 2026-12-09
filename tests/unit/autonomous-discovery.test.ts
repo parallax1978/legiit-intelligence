@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PerformanceQualification, QualifiedPerformanceSource } from "@/lib/intelligence/types";
 import type { NormalizedPost } from "@/lib/providers/types";
 import { getActiveHomepageBriefings, runAutonomousAgentCycle, runSingleIntelligenceAgentMission } from "@/lib/intelligence/agents";
 import { runBoundedWorkerBatch } from "@/lib/jobs/worker";
@@ -8,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   research: vi.fn(),
   searchPosts: vi.fn(),
   assessRelevance: vi.fn(),
+  qualifyPerformance: vi.fn(),
   ingest: vi.fn(),
   recordUsage: vi.fn(),
   completeQuery: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock("@/lib/intelligence/engine", () => ({
   sanitizeXSearchQuery: (value: string) => value,
   filterRelevantDiscoveryPosts: mocks.assessRelevance,
 }));
+vi.mock("@/lib/intelligence/performance", () => ({ qualifyExceptionalPerformance: mocks.qualifyPerformance }));
 vi.mock("@/lib/providers/registry", () => ({
   getSocialDataProvider: () => ({ searchPosts: mocks.searchPosts }),
 }));
@@ -56,20 +59,70 @@ const mission = {
   prompt: "SEO questions",
 };
 
-function briefingSources() {
-  return ["one", "two", "three"].map((authorUsername, index) => ({
-    authorUsername,
-    canonicalUrl: `https://x.com/${authorUsername}/status/${index + 1}`,
-    text: "Relevant source excerpt",
-  }));
+function briefingSources(): QualifiedPerformanceSource[] {
+  return ["one", "two", "three"].map((authorUsername, index) => {
+    const externalId = String(10000 + index);
+    const canonicalUrl = `https://x.com/${authorUsername}/status/${externalId}`;
+    const metricsObservedAt = new Date().toISOString();
+    return {
+      externalId,
+      authorUsername,
+      canonicalUrl,
+      text: "Relevant source excerpt",
+      citationUrl: canonicalUrl,
+      metricsObservedAt,
+      likes: 600,
+      reposts: null,
+      impressions: 12_000,
+      replies: null,
+      quotes: null,
+      bookmarks: null,
+      engagementTotal: 600,
+      outlierScore: null,
+      authorBio: null,
+      authorDisplayName: null,
+      authorFollowersCount: 5_000,
+      contentFormat: "text",
+      postType: "original",
+      publishedAt: new Date(Date.now() - 86_400_000).toISOString(),
+      origin: "live_x_search",
+      queryOrigin: "seo",
+      relevanceLevel: "central",
+      relevanceScore: 95,
+      satisfiesObjective: true,
+      relevanceReason: "Addresses SEO.",
+      performanceQualification: {
+        version: 1,
+        authorUsername,
+        authorVerification: "named_citation",
+        postId: externalId,
+        method: "absolute_threshold",
+        observedAt: metricsObservedAt,
+        metric: "likes",
+        value: 600,
+        floor: 500,
+        followers: 5_000,
+      },
+    };
+  });
 }
 
-function activePostsQuery(sources: ReturnType<typeof briefingSources>) {
+function activePostsQuery(
+  sources: Array<Pick<QualifiedPerformanceSource, "canonicalUrl" | "externalId"> & {
+    protected?: boolean;
+    tombstoned?: boolean;
+  }>,
+) {
   return {
     select: vi.fn().mockReturnThis(),
     eq: vi.fn().mockReturnThis(),
     in: vi.fn(async () => ({
-      data: sources.map((source) => ({ canonical_url: source.canonicalUrl })),
+      data: sources.map((source) => ({
+        external_id: source.externalId,
+        canonical_url: source.canonicalUrl,
+        deletion_state: source.tombstoned ? "tombstoned" : "active",
+        profiles: { deletion_state: "active", is_protected: source.protected ?? false },
+      })),
     })),
   };
 }
@@ -177,6 +230,7 @@ describe("autonomous discovery guardrails", () => {
     const firstAttemptAt = Date.parse("2026-12-09T15:00:00.000Z");
     const runtime = {
       claimId: "previous",
+      performanceVersion: 1,
       lastAttemptAt: firstAttemptAt,
       attemptedByType: { trending_now: firstAttemptAt } as Record<string, number>,
     };
@@ -224,8 +278,23 @@ describe("autonomous discovery guardrails", () => {
     expect(mocks.research).toHaveBeenCalledOnce();
   });
 
-  it("serves a grounded summary with convergence, and hides the summary after a source is removed", async () => {
-    const sources = briefingSources();
+  it("serves only qualified cards and hides findings with known unavailable sources or comparators", async () => {
+    const [lead, ...others] = briefingSources() as [QualifiedPerformanceSource, ...QualifiedPerformanceSource[]];
+    const comparator = "https://x.com/i/web/status/70001";
+    const baseline: PerformanceQualification = {
+      ...lead.performanceQualification,
+      method: "creator_baseline",
+      floor: 100,
+      comparator: {
+        median: 100,
+        multiple: 6,
+        sampleSize: 3,
+        minAgeHours: 24,
+        maxAgeHours: 35,
+        sourceUrls: [comparator, "https://x.com/one/status/70002", "https://x.com/one/status/70003"],
+      },
+    };
+    const sources = [{ ...lead, performanceQualification: baseline }, ...others];
     const rows = [{
       id: "grounded",
       briefing_type: "trending_now",
@@ -245,13 +314,25 @@ describe("autonomous discovery guardrails", () => {
       order: vi.fn().mockReturnThis(),
       limit: vi.fn(async () => ({ data: rows })),
     };
-    let activeSources = sources;
+    let indexRows: Parameters<typeof activePostsQuery>[0] = sources;
     mocks.database.mockReturnValue({
-      from: (table: string) => table === "posts" ? activePostsQuery(activeSources) : briefings,
+      from: (table: string) => table === "posts" ? activePostsQuery(indexRows) : briefings,
     });
 
     await expect(getActiveHomepageBriefings()).resolves.toMatchObject([{ id: "grounded" }]);
-    activeSources = sources.slice(0, 2);
+    indexRows = [...sources, {
+      canonicalUrl: "https://x.com/one/status/70001",
+      externalId: "70001",
+      protected: true,
+    }];
+    await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
+    indexRows = sources.slice(0, 2);
+    await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
+    indexRows = sources;
+    rows[0]!.supporting_sources = sources.map(({ performanceQualification, ...source }) => ({
+      ...source,
+      performanceQualification: { ...performanceQualification, value: 0 },
+    }));
     await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
   });
 
@@ -275,38 +356,48 @@ describe("autonomous discovery guardrails", () => {
     expect(from).toHaveBeenCalledExactlyOnceWith("posts");
   });
 
-  it("records discovery spend while sending only relevant posts and their authors to ingestion", async () => {
+  it("seeks smaller creators in exploration and archives only posts that pass relevance and performance", async () => {
     const selected = {
       externalId: "relevant-post",
       authorExternalId: "relevant-author",
+      provenance: { provider: "xai_grok" },
     } as NormalizedPost;
+    const ordinary = { externalId: "ordinary-post", authorExternalId: "ordinary-author" } as NormalizedPost;
     const unrelated = {
       externalId: "unrelated-post",
       authorExternalId: "unrelated-author",
     } as NormalizedPost;
     const selectedAuthor = { externalId: selected.authorExternalId };
     const search = {
-      posts: [selected, unrelated],
-      profiles: [selectedAuthor, { externalId: unrelated.authorExternalId }],
+      posts: [selected, ordinary, unrelated],
+      profiles: [selectedAuthor, { externalId: ordinary.authorExternalId }, { externalId: unrelated.authorExternalId }],
       usage: { estimatedCostUsd: 0.04 },
     };
     mocks.searchPosts.mockResolvedValue(search);
-    mocks.assessRelevance.mockResolvedValue([selected]);
+    mocks.assessRelevance.mockResolvedValue([selected, ordinary]);
+    const proof = briefingSources()[0]!.performanceQualification;
+    mocks.qualifyPerformance.mockResolvedValue({
+      qualified: [{ externalId: selected.externalId, performanceQualification: proof }],
+      unqualifiedCount: 1,
+      usage: [{ estimatedCostUsd: 0.02 }],
+    });
     mocks.ingest.mockResolvedValue({
       uniqueNewPosts: 1,
       duplicatePostsUpdated: 0,
       discoveredAuthorExternalIds: [selected.authorExternalId],
     });
     mocks.database.mockReturnValue({
-      from: () => ({
-        select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null }) }) }),
+      from: (table: string) => ({
+        select: () => ({ eq: () => ({ maybeSingle: async () => ({
+          data: table === "discovery_queries" ? { status: "active", query_variant_type: "exploration" } : null,
+        }) }) }),
         update: () => ({ eq: async () => ({ error: null }) }),
       }),
       rpc: async () => ({
         data: [{
           id: "discovery-job",
           job_type: "discovery_search",
-          payload: { query_text: "SEO reporting" },
+          payload: { query_text: "SEO reporting", discovery_query_id: "explore-seo" },
         }],
       }),
     });
@@ -314,20 +405,24 @@ describe("autonomous discovery guardrails", () => {
     await expect(runBoundedWorkerBatch(1)).resolves.toMatchObject({ completed: 1 });
     expect(mocks.searchPosts).toHaveBeenCalledWith(
       "SEO reporting",
-      expect.objectContaining({ timeoutMs: 18_000 })
+      expect.objectContaining({ timeoutMs: 18_000, performanceGoal: "smaller_creators" })
+    );
+    expect(mocks.qualifyPerformance).toHaveBeenCalledWith(
+      [selected, ordinary],
+      expect.objectContaining({ audience: "smaller" }),
     );
     expect(mocks.recordUsage).toHaveBeenCalledWith(search.usage, expect.objectContaining({
       jobId: "discovery-job",
     }));
     expect(mocks.ingest).toHaveBeenCalledWith({
-      posts: [selected],
+      posts: [{ ...selected, provenance: { ...selected.provenance, performanceQualification: proof } }],
       profiles: [selectedAuthor],
       defaultTopicId: null,
     });
     expect(mocks.completeQuery).toHaveBeenCalledWith(expect.anything(), expect.anything(), {
-      postsFetched: 2,
+      postsFetched: 3,
       uniqueIngested: 1,
-      costUsd: 0.04,
+      costUsd: 0.06,
       cooldownHours: 6,
     });
   });

@@ -7,14 +7,14 @@ import { EmptyStatePanel } from "@/components/search/empty-state-panel";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "Trending English X Posts",
+  title: "Verified Standout X Posts",
   description:
-    "Public trending feed highlighting high-outlier, high-velocity, and top-engagement English X posts.",
+    "Qualifying X posts with supporting performance evidence.",
   alternates: { canonical: "/trending" },
 };
 
 const TABS = [
-  { key: "outlier_desc", label: "Top Outliers" },
+  { key: "outlier_desc", label: "Highest Relative Performance" },
   { key: "velocity_desc", label: "Fastest Velocity" },
   { key: "acceleration_desc", label: "Accelerating" },
   { key: "engagement_desc", label: "Most Engaged" },
@@ -28,14 +28,14 @@ export default async function TrendingPage({
 }) {
   const { sort } = await searchParams;
   const activeSort = TABS.some((t) => t.key === sort) ? sort! : "outlier_desc";
-  const result = await executePostSearch({ sortBy: activeSort, limit: 24 });
+  const result = await executePostSearch({ sortBy: activeSort, exceptionalOnly: true, limit: 24 });
 
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8 space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-[#101828] dark:text-white">
-            Public Trending Feed
+            Verified Standout Posts
           </h1>
           <p className="mt-1 text-sm text-[#475467] dark:text-[#98A2B3]">
             {result.coverageCaveat}
@@ -70,7 +70,7 @@ export default async function TrendingPage({
           reason={result.emptyReason === "ok" ? "pending_collection" : result.emptyReason}
           message={
             result.emptyMessage ??
-            "No indexed English X posts available in the trending feed yet."
+            "There are no verified standout posts to show yet."
           }
         />
       )}

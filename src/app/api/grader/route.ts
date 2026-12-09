@@ -40,7 +40,7 @@ export async function GET(request: Request) {
   let liveIndexedNow = false;
 
   // On-demand live Grok x_search lookup when handle isn't indexed yet (or has 0 posts)
-  if (!detail || detail.topPosts.length === 0) {
+  if (!detail || detail.recentPosts.length === 0) {
     const caps = getRuntimeCapabilities();
     const state = await getSystemCollectionState();
     if (
@@ -95,12 +95,12 @@ export async function GET(request: Request) {
   const aiAssessment = await generateCreatorAiAssessment({
     username: detail.profile.username,
     bio: detail.profile.bio,
-    posts: detail.topPosts.slice(0, 8).map((p) => ({
+    posts: detail.topPosts.slice(0, 8).flatMap((p) => p.performanceQualification ? [{
       text: p.text,
-      impressions: p.latest_impressions,
-      engagement: p.latest_engagement,
+      canonicalUrl: p.canonical_url,
       contentFormat: p.content_format,
-    })),
+      performance: p.performanceQualification,
+    }] : []),
   });
 
   return NextResponse.json({
@@ -117,6 +117,7 @@ export async function GET(request: Request) {
       canonicalUrl: detail.profile.canonical_url,
     },
     grade: detail.grade,
+    qualifiedExampleCount: detail.topPosts.length,
     aiAssessment,
     growth: detail.growth,
     formatBreakdown: detail.formatBreakdown,

@@ -27,7 +27,7 @@ export async function generateMetadata({
     title: `@${detail.profile.username} — X Creator Intelligence Report`,
     description:
       detail.profile.bio?.slice(0, 155) ??
-      `Indexed English X performance report and outlier history for @${detail.profile.username}.`,
+      `Indexed English X performance report and qualified standout posts for @${detail.profile.username}.`,
     alternates: { canonical: `/creators/${detail.profile.username}` },
     robots: substantive ? { index: true, follow: true } : { index: false, follow: true },
   };
@@ -130,9 +130,9 @@ export default async function CreatorDetailPage({
           </div>
         </div>
         <div className="surface-card rounded-xl p-4">
-          <div className="text-xs text-[#667085] dark:text-[#98A2B3]">Outlier Hit Rate (2x+)</div>
+          <div className="text-xs text-[#667085] dark:text-[#98A2B3]">Qualified Examples</div>
           <div className="mt-1 text-xl font-bold text-[#101828] dark:text-white">
-            {formatNullablePercent(detail.grade.outlierHitRate)}
+            {formatNullableMetric(detail.topPosts.length)}
           </div>
         </div>
       </div>
@@ -156,11 +156,11 @@ export default async function CreatorDetailPage({
         </div>
       )}
 
-      {/* Top Outlier Posts */}
+      {/* Qualified posts */}
       <section className="space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold text-[#101828] dark:text-white">
-            Indexed Posts by @{detail.profile.username}
+            Verified Standout Posts by @{detail.profile.username}
           </h2>
           <Link
             href={`/search?author=${encodeURIComponent(detail.profile.username)}`}
@@ -170,11 +170,15 @@ export default async function CreatorDetailPage({
           </Link>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {detail.topPosts.map((post) => (
-            <PostCard key={post.id} post={post} />
-          ))}
-        </div>
+        {detail.topPosts.length ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {detail.topPosts.map((post) => (
+              <PostCard key={post.id} post={post} />
+            ))}
+          </div>
+        ) : (
+          <p className="text-sm text-[#475467] dark:text-[#98A2B3]">No indexed posts from this creator met the performance requirements.</p>
+        )}
       </section>
     </div>
   );

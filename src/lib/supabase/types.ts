@@ -1,3 +1,5 @@
+import type { PerformanceQualification } from "@/lib/intelligence/types";
+
 export type PlatformSlug = "x" | "facebook" | "instagram" | "tiktok" | "youtube";
 export type PlatformStatus = "active" | "in_development";
 export type ContentFormat =
@@ -99,6 +101,7 @@ export interface IndexedPostItem {
     canonical_url: string;
   };
   score: PostScoreRecord | null;
+  performanceQualification?: PerformanceQualification | null;
   topics: Array<{
     slug: string;
     name: string;

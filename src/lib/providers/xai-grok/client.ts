@@ -9,6 +9,7 @@ import {
   type ProviderProfileLookupResult,
   type ProviderSearchOptions,
   type ProviderSearchResult,
+  type ProviderTimelineOptions,
   type ProviderTimelineResult,
   type ProviderUsageEvent,
   type SocialDataProvider,
@@ -659,6 +660,11 @@ export class XaiGrokProvider implements SocialDataProvider {
       sinceTime ?? -Infinity
     );
     const endAt = options.endTime ? Date.parse(options.endTime) : NaN;
+    const performanceFocus = options.performanceGoal
+      ? `\nSearch for posts that actually performed unusually well, using directly observed view or interaction counts. A post merely discussing virality or a useful tactic does not meet this instruction.${options.performanceGoal === "smaller_creators"
+        ? " Prioritize independent, niche or smaller creators. Record exact observed follower counts when the tool provides them. Do not infer audience size."
+        : " Seek a range of creator sizes and include smaller accounts with strong results."}`
+      : "";
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_search_posts",
@@ -674,7 +680,7 @@ STRICT DATA INTEGRITY RULES:
 - ONLY return real posts actually returned by x_search right now with verbatim post text, exact numeric status IDs, and exact author handles.
 - Keep each post "text" verbatim up to the first 380 characters (if a post is a long thread or X article, copy the first 380 characters verbatim rather than streaming thousands of words) and keep "author_bio" under 100 characters (or null).
 - NEVER invent posts, IDs, handles, bios, or numbers.
-- Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.`,
+- Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.${performanceFocus}`,
       prompt: `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,
     });
 
@@ -904,7 +910,7 @@ STRICT DATA INTEGRITY RULES:
 
   async getUserTimeline(
     externalUserId: string,
-    options: { maxResults?: number } = {}
+    options: ProviderTimelineOptions = {}
   ): Promise<ProviderTimelineResult> {
     const cleanHandle = sanitizeUsername(
       externalUserId.startsWith("handle:")
@@ -912,21 +918,32 @@ STRICT DATA INTEGRITY RULES:
         : externalUserId
     );
     const maxResults = Math.max(5, Math.min(options.maxResults ?? 10, 12));
-    const startAt = new Date(Date.now() - 30 * DAY_MS).setUTCHours(0, 0, 0, 0);
+    const defaultStart = new Date(Date.now() - 30 * DAY_MS).setUTCHours(0, 0, 0, 0);
+    const requestedStart = options.startTime ? Date.parse(options.startTime) : NaN;
+    const requestedEnd = options.endTime ? Date.parse(options.endTime) : NaN;
+    const startAt = Number.isFinite(requestedStart) ? requestedStart : defaultStart;
+    const endAt = Number.isFinite(requestedEnd) ? requestedEnd : undefined;
+    const anchorIds = [...new Set((options.anchorPostIds ?? [])
+      .map(parseStatusId).filter((id): id is string => id !== null))].slice(0, 6);
+    const historyRequest = anchorIds.length
+      ? `Find these candidate status IDs in @${cleanHandle}'s handle-scoped results: ${anchorIds.join(", ")}. Include every candidate the tool returned as part of this handle's timeline. Then include recent prior posts of the same format and type for comparison. Choose prior posts by proximity in time, independent of result metrics.`
+      : `Retrieve up to ${maxResults} recent public English posts by @${cleanHandle}`;
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_user_timeline",
       maxTurns: 1,
+      timeoutMs: options.timeoutMs,
       jsonSchema: { name: "x_timeline_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         allowed_x_handles: [cleanHandle],
         from_date: new Date(startAt).toISOString().slice(0, 10),
+        to_date: !anchorIds.length && endAt !== undefined ? new Date(endAt).toISOString().slice(0, 10) : undefined,
       },
       instructions: `Use x_search to fetch up to ${maxResults} recent public ENGLISH posts authored by @${cleanHandle}.
 STRICT DATA INTEGRITY RULES:
 - ONLY include real posts returned by x_search right now with verbatim text, real numeric status IDs, and exact observed metrics.
 - Return null for any unobserved metric (never guess or fabricate numbers).`,
-      prompt: `Retrieve up to ${maxResults} recent public English posts by @${cleanHandle}`,
+      prompt: historyRequest,
     });
 
     const normalized = this.normalizeFromGrokOutput(
@@ -935,7 +952,7 @@ STRICT DATA INTEGRITY RULES:
       "xai_user_timeline",
       httpStatus,
       latencyMs,
-      { maxResults, startAt, username: cleanHandle }
+      { maxResults, startAt, endAt, username: cleanHandle }
     );
 
     return {

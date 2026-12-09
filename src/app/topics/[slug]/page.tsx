@@ -20,7 +20,7 @@ export async function generateMetadata({
   }
   const substantive = detail.topPosts.length >= 3;
   return {
-    title: `${detail.topic.name} — X Topic Trends & Outlier Posts`,
+    title: `${detail.topic.name} — X Topic Trends & Verified Standouts`,
     description: detail.topic.description,
     alternates: { canonical: `/topics/${detail.topic.slug}` },
     robots: substantive ? { index: true, follow: true } : { index: false, follow: true },
@@ -128,7 +128,7 @@ export default async function TopicDetailPage({
       {detail.topPosts.length > 0 ? (
         <div className="space-y-4">
           <h2 className="text-lg font-semibold text-[#101828] dark:text-white">
-            Top Indexed Posts in {detail.topic.name}
+            Verified Standouts in {detail.topic.name}
           </h2>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {detail.topPosts.map((post) => (
@@ -139,7 +139,7 @@ export default async function TopicDetailPage({
       ) : (
         <EmptyStatePanel
           reason="insufficient_coverage"
-          message={`No real English X posts have been classified under ${detail.topic.name} yet.`}
+          message={`No indexed posts in this time window met the performance requirements for ${detail.topic.name}.`}
         />
       )}
     </div>

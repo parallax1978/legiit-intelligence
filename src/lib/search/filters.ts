@@ -2,6 +2,7 @@ import { z } from "zod";
 import { createServiceRoleClient, createServerSupabaseClient } from "@/lib/supabase/server";
 import { getRuntimeCapabilities } from "@/lib/env";
 import { decodeCursor, encodeCursor } from "@/lib/utils";
+import { applyIndexedOutlierEvidence, indexedPerformanceQualification } from "@/lib/search/performance";
 import type {
   ContentFormat,
   EmptyStateReason,
@@ -87,6 +88,8 @@ export const SearchFiltersSchema = z.object({
   minBookmarks: optionalNonNegativeInt,
   minEngagement: optionalNonNegativeInt,
   minOutlier: optionalNumber,
+  exceptionalOnly: z.union([z.boolean(), z.enum(["true", "false"])]).optional()
+    .transform((value) => value === true || value === "true"),
   minVelocity: optionalNumber,
   minAcceleration: optionalNumber,
   sortBy: z.enum(SORT_OPTIONS).optional().default("recent_desc"),
@@ -225,6 +228,7 @@ function mapRawPostRow(row: Record<string, unknown>): IndexedPostItem {
       }>)
     : [];
 
+  const performanceQualification = indexedPerformanceQualification(row, String(authorRaw?.username ?? ""));
   const topics = postTopicsArr
     .map((pt) => {
       const t = Array.isArray(pt.topics) ? pt.topics[0] : pt.topics;
@@ -319,7 +323,8 @@ function mapRawPostRow(row: Record<string, unknown>): IndexedPostItem {
       followers_count: numOrNull(authorRaw?.followers_count),
       canonical_url: String(authorRaw?.canonical_url ?? "https://x.com"),
     },
-    score,
+    score: applyIndexedOutlierEvidence(score, performanceQualification),
+    performanceQualification,
     topics,
   };
 }
@@ -332,8 +337,10 @@ export async function executePostSearch(
     ? parsed.data
     : SearchFiltersSchema.parse({});
 
-  const coverageCaveat =
-    "Results reflect Legiit Intelligence's sampled English X index and do not represent all of X.";
+  const requiresExceptionalPerformance = filters.exceptionalOnly || filters.sortBy === "outlier_desc" || filters.minOutlier !== undefined;
+  const coverageCaveat = requiresExceptionalPerformance
+    ? "Results show qualified posts from Legiit Intelligence’s sampled English X index."
+    : "Results reflect Legiit Intelligence’s sampled English X index.";
 
   if (filters.platform !== "x") {
     return {
@@ -446,7 +453,7 @@ export async function executePostSearch(
     .select(
       `
       id, external_id, author_external_id, text, content_format, post_type, language,
-      published_at, canonical_url, has_media, media_types,
+      published_at, canonical_url, provenance, has_media, media_types,
       latest_impressions, latest_likes, latest_replies, latest_reposts, latest_quotes,
       latest_bookmarks, latest_engagement, latest_metrics_observed_at,
       profiles!inner(id, external_id, username, display_name, profile_image_url, verified_type, followers_count, canonical_url, deletion_state, is_protected),
@@ -460,6 +467,9 @@ export async function executePostSearch(
     .eq("profiles.deletion_state", "active")
     .eq("profiles.is_protected", false);
 
+  if (requiresExceptionalPerformance) {
+    query = query.eq("provenance->performanceQualification->>version", "1");
+  }
   if (filters.q) {
     query = query.textSearch("search_vector", filters.q, {
       type: "websearch",
@@ -553,13 +563,15 @@ export async function executePostSearch(
   }
 
   let mapped = (data ?? []).map((r) => mapRawPostRow(r as Record<string, unknown>));
+  if (requiresExceptionalPerformance) {
+    mapped = mapped.filter((item) => item.performanceQualification);
+  }
 
   if (filters.minOutlier !== undefined) {
     mapped = mapped.filter(
       (item) =>
-        item.score?.outlier_score !== null &&
-        item.score?.outlier_score !== undefined &&
-        item.score.outlier_score >= filters.minOutlier!
+        item.performanceQualification?.comparator !== undefined &&
+        item.performanceQualification.comparator.multiple >= filters.minOutlier!
     );
   }
   if (filters.minVelocity !== undefined) {
@@ -580,7 +592,10 @@ export async function executePostSearch(
   }
 
   if (filters.sortBy === "outlier_desc") {
-    mapped.sort((a, b) => (b.score?.outlier_score ?? -1) - (a.score?.outlier_score ?? -1));
+    mapped.sort((a, b) =>
+      (b.performanceQualification?.comparator?.multiple ?? -1) -
+        (a.performanceQualification?.comparator?.multiple ?? -1)
+    );
   } else if (filters.sortBy === "velocity_desc") {
     mapped.sort(
       (a, b) =>
@@ -610,7 +625,7 @@ export async function executePostSearch(
       ? encodeCursor({
           sortValue:
             filters.sortBy === "outlier_desc"
-              ? (lastItem.score?.outlier_score ?? null)
+              ? (lastItem.performanceQualification?.comparator?.multiple ?? null)
               : filters.sortBy === "engagement_desc"
                 ? lastItem.latest_engagement
                 : lastItem.published_at,
@@ -655,7 +670,7 @@ export async function executePostSearch(
   return {
     items: pageItems,
     nextCursor,
-    totalMatchedEstimate: count ?? pageItems.length,
+    totalMatchedEstimate: requiresExceptionalPerformance ? mapped.length : count ?? pageItems.length,
     emptyReason: "ok",
     emptyMessage: null,
     coverageCaveat,

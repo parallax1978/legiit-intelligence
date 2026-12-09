@@ -1,26 +1,21 @@
 # Research evidence and operating bounds
 
-Grok is the only social research provider. The Responses API uses native `x_search` for discovery. Grok Chat Completions handles intent, topical relevance, and synthesis.
+Grok is the only discovery and analysis provider. New questions search live X for repeatedly cited public examples, including smaller creators. Recent indexed posts can guide the search or supply comparable snapshots. They cannot replace current discovery. Follow-up analysis can reuse checked sources from its own conversation.
 
-## Evidence path
+## Qualification
 
-- A candidate needs a matching X status ID in xAI response citations. When the citation includes an author, the handle must also match. A neutral status URL verifies the cited ID while leaving the author and post excerpt provider-reported.
-- Recent searches use publication time encoded in the cited status ID. Unknown or future dates do not count as fresh evidence. A candidate's fetch time remains separate from its publication date.
-- The research engine reuses active, cited database rows within the question's time window. When evidence is thin, a bounded refinement can recheck links from previously collected X posts. Only fresh Grok responses with matching citations and relevant text qualify as sources. New research and discovery ingestion require topical relevance first.
-- A full brief requires at least three cited posts from at least two authors and a synthesized finding with supporting sources. Cross-author patterns require links from at least two distinct handles. Opportunities and drafts retain links only to the evidence set. If the evidence is thin or analysis fails, the turn can still show the sources gathered and explain the outcome.
-- Citation matching corroborates a post reference. Grok supplies excerpts and metrics from its retrieval, and the application cannot independently prove that each excerpt or number matches the original post. Engagement summaries render the returned snapshots and preserve missing fields. The sample cannot establish platform-wide trends or causation.
+A post must match the topic and have a provider citation for the exact X status. The performance check uses observed public metrics and checks that an identified creator owns the post. The strongest route is at least three comparable posts by the same creator, using the same metric and format and snapshots from comparable points in the posts' lifetime. The new post must beat the sample median by at least 3× and have at least 1,000 views, 100 likes, or 30 reposts on the qualifying metric. An observed view count below 1,000 disqualifies the post. The sample is a median of the available comparable snapshots.
 
-## Spend and failure handling
+A post without a reliable historical comparison may qualify on audience evidence for a known creator with at most 25,000 followers. The observed figures must show at least 10,000 views and 3× the follower count, 500 likes and 5% of the follower count, or 100 reposts and 2% of the follower count. Larger creators and creators with unknown audience size need a historical comparison.
 
-- A turn can start at most three live retrieval calls across the initial and refinement rounds. Live searches get up to 26 seconds, and a refinement needs at least 22 seconds of remaining retrieval time. A timed-out or unreadable intent plan falls back to direct topic extraction. Administrator or cron authorization is required to force live search or set a diagnostic query.
-- Ordinary interactive retrieval and discovery workers claim a query in Postgres before requesting Grok. A successful call sets the configured cooldown. A failed or interrupted attempt leaves a short claim expiry. This prevents simultaneously paying for the same ordinary normalized search while allowing retries.
-- Public and signed-in research quotas require a working shared database. Quotas count requests rather than dollars. Provider result counts guide search depth, but xAI charges for the provider's actual retrieval effort. A provider billing cap and invoice reconciliation remain separate controls.
-- Search failures are recorded with status, latency, and a distinct operation. Their costs remain unknown until reconciled with provider billing. A partial or exhausted search cannot generate a confident-looking empty report or replace a public briefing.
+Qualification is applied before the engine can analyze hooks or recommend a draft and before autonomous discovery publishes a briefing. Every qualifying source carries its qualifying metric, observation date, known audience size, and comparison sources where applicable. Observed metrics describe a snapshot supplied by Grok. A high response does not establish that a specific hook caused it.
+
+## Sparse evidence and database growth
+
+The engine refines live searches when few posts qualify. Search depth, author lookups, and synthesis are bounded to keep requests responsive. A limited sample or provider failure can produce an insufficient-evidence result. Missing numbers never supply qualifying performance.
+
+Research persists topical, qualified examples and may refresh supporting observations after new retrieval. Older records without proof remain available as historical data. When a main or comparison source is removed from the index, sessions that relied on those posts and their subsequent turns are withheld. Briefings and performance-only views apply the same verification policy.
 
 ## Release validation
 
-Run the unit and integration suite, then exercise the research workspace against a staging deployment with test accounts and approved Grok credits. Verify at least one ordinary query, a recent narrow-window query, a follow-up grounded in prior findings, a case with missing metrics, and a query expected to yield sparse evidence. Compare each substantive finding with the cited source and record which answers would change a publishing decision. Reconcile provider cost and check that concurrent duplicate requests do not create duplicate retrieval.
-
-Batch refresh can surface confirmed, cited results for the requested IDs. Missing or model-only unavailable IDs do not establish that a post was removed. Any confirmed removal should follow the application's tombstone process rather than inferring deletion from retrieval failure.
-
-When an owner reopens a saved conversation, the server checks the retained source IDs against current deletion states. It withholds the affected answer and every later answer in the conversation, since follow-ups can quote earlier findings. A source missing from the index can still be valid evidence for a saved report. If the database check itself fails, the server withholds the history until it can complete that check.
+Exercise live research across several industries. Compare recommendations against the original linked posts. Record how many qualify, whether the display matches their observed metrics and the comparison record, and cases where the app returns insufficient evidence. Check that an older or unqualified post cannot re-enter through a followed-up report, search shortcut, or cached briefing.

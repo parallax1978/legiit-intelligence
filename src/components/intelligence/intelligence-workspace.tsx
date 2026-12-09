@@ -2,9 +2,11 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { ArrowDown, ArrowRight, ArrowUpRight, Lightbulb, LoaderCircle, LockKeyhole, Plus, TrendingUp, Trophy } from "lucide-react";
+import { ArrowDown, ArrowRight, Lightbulb, LoaderCircle, LockKeyhole, Plus, TrendingUp, Trophy } from "lucide-react";
 import type { IntelligenceBriefingRecord, ResearchTurnResult, UserBusinessContext } from "@/lib/intelligence/types";
-import { IntelligenceReportView, xPostLink } from "@/components/intelligence/report-view";
+import { IntelligenceReportView } from "@/components/intelligence/report-view";
+import { PerformanceEvidenceList, xPostLink } from "@/components/intelligence/performance-evidence";
+import { isPerformanceQualification } from "@/lib/intelligence/performance-proof";
 
 const TASKS = {
   trends: {
@@ -51,7 +53,23 @@ const briefingLabels: Record<IntelligenceBriefingRecord["briefing_type"], string
 };
 
 function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecord[] }) {
-  const featured = briefings.slice(0, 3);
+  const featured = briefings.flatMap((briefing) => {
+    const findings = briefing.structured_findings.keyDiscoveries;
+    const summary = Array.isArray(findings)
+      ? findings.find((finding) => finding?.finding === briefing.executive_summary)
+      : null;
+    if (!Array.isArray(summary?.sourceUrls)) return [];
+
+    const summaryUrls = new Set(summary.sourceUrls.map(xPostLink));
+    const sources = briefing.supporting_sources.flatMap((source) => {
+      const href = xPostLink(source.canonicalUrl);
+      if (!href || !summaryUrls.has(href) || !isPerformanceQualification(source.performanceQualification)) {
+        return [];
+      }
+      return [{ href, author: source.authorUsername, performance: source.performanceQualification }];
+    });
+    return sources.length ? [{ briefing, sources }] : [];
+  }).slice(0, 3);
 
   return (
     <aside className="research-briefings" aria-labelledby="briefings-title">
@@ -64,11 +82,7 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
       </div>
       {featured.length ? (
         <div className="research-briefing-list">
-          {featured.map((briefing) => {
-            const sources = briefing.supporting_sources
-              .map((source) => ({ ...source, href: xPostLink(source.canonicalUrl) }))
-              .filter((source) => source.href !== null);
-            return (
+          {featured.map(({ briefing, sources }) => (
               <details key={briefing.id} className="research-briefing">
                 <summary>
                   <span className="research-briefing-type">{briefingLabels[briefing.briefing_type]}</span>
@@ -78,24 +92,15 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
                 <div className="research-briefing-body">
                   <p>{briefing.executive_summary}</p>
                   {briefing.confidence_note && <p className="research-muted">{briefing.confidence_note}</p>}
-                  {sources.length > 0 && <ul className="research-source-links">
-                    {sources.slice(0, 4).map((source) => (
-                      <li key={source.canonicalUrl}>
-                        <a href={source.href!} target="_blank" rel="noreferrer">
-                          @{source.authorUsername} <ArrowUpRight size={13} aria-hidden="true" />
-                        </a>
-                      </li>
-                    ))}
-                  </ul>}
+                  <PerformanceEvidenceList sources={sources} />
                 </div>
               </details>
-            );
-          })}
+          ))}
         </div>
       ) : (
         <div className="research-briefings-empty">
           <p>No recent findings to show yet.</p>
-          <p>Start with a topic you know. You’ll get a short brief, links to the original posts, and ideas you can use.</p>
+          <p>New findings appear when posts meet the performance standard.</p>
         </div>
       )}
     </aside>

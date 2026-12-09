@@ -2,6 +2,7 @@ import "server-only";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getRuntimeCapabilities } from "@/lib/env";
 import { hashContent } from "@/lib/crypto/tokens";
+import { hasConsistentPerformanceCounts } from "@/lib/intelligence/performance-proof";
 import {
   FORMULA_VERSION,
   computeEngagement,
@@ -162,6 +163,90 @@ export interface IngestionBatchSummary {
   snapshotsInserted: number;
   scoresRecomputed: number;
   discoveredAuthorExternalIds: string[];
+}
+
+function latestObservedMetrics(post: NormalizedPost, engagement: ReturnType<typeof computeEngagement>) {
+  return {
+    latest_impressions: post.metrics.impressions,
+    latest_likes: post.metrics.likes,
+    latest_replies: post.metrics.replies,
+    latest_reposts: post.metrics.reposts,
+    latest_quotes: post.metrics.quotes,
+    latest_bookmarks: post.metrics.bookmarks,
+    latest_engagement: engagement.engagementTotal,
+    latest_metrics_observed_at: post.metrics.observedAt,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+async function appendPostMetrics(
+  db: NonNullable<ReturnType<typeof createServiceRoleClient>>,
+  post: NormalizedPost,
+  postId: string,
+  engagement: ReturnType<typeof computeEngagement>,
+) {
+  const { error } = await db.from("post_metrics").insert({
+    post_id: postId,
+    observed_at: post.metrics.observedAt,
+    impressions: post.metrics.impressions,
+    likes: post.metrics.likes,
+    replies: post.metrics.replies,
+    reposts: post.metrics.reposts,
+    quotes: post.metrics.quotes,
+    bookmarks: post.metrics.bookmarks,
+    engagement_total: engagement.engagementTotal,
+    engagement_definition_version: engagement.definitionVersion,
+    source_provider: post.provenance.provider,
+    raw_metric_keys: post.metrics.rawMetricKeys,
+  });
+  return !error;
+}
+
+export async function refreshExistingPostMetrics(posts: NormalizedPost[]): Promise<{
+  snapshotsInserted: number;
+  duplicatePostsUpdated: number;
+}> {
+  const db = createServiceRoleClient();
+  if (!db) throw new Error("Supabase service client required for metric refresh.");
+  const candidates = new Map(posts.map((post) => [post.externalId, post]));
+  if (candidates.size === 0) return { snapshotsInserted: 0, duplicatePostsUpdated: 0 };
+
+  const { data, error } = await db
+    .from("posts")
+    .select("id, external_id, provenance, profiles!posts_author_profile_id_fkey(deletion_state,is_protected), platforms!inner(slug)")
+    .eq("platforms.slug", "x")
+    .eq("deletion_state", "active")
+    .in("external_id", [...candidates.keys()]);
+  if (error) throw new Error("Could not load active posts for metric refresh.");
+
+  let snapshotsInserted = 0;
+  let duplicatePostsUpdated = 0;
+  for (const row of data ?? []) {
+    const post = candidates.get(row.external_id);
+    const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+    if (!post || profile?.deletion_state !== "active" || profile.is_protected !== false ||
+        !hasConsistentPerformanceCounts(post.metrics) || !post.metrics.rawMetricKeys.length) continue;
+
+    const engagement = computeEngagement(post.metrics);
+    if (!await appendPostMetrics(db, post, row.id, engagement)) continue;
+    snapshotsInserted += 1;
+
+    // A qualified observation remains pinned to the proof that made it displayable.
+    if (row.provenance?.performanceQualification) continue;
+
+    const { data: updated } = await db
+      .from("posts")
+      .update(latestObservedMetrics(post, engagement))
+      .eq("id", row.id)
+      .eq("deletion_state", "active")
+      .is("provenance->performanceQualification", null)
+      .or(`latest_metrics_observed_at.is.null,latest_metrics_observed_at.lte.${post.metrics.observedAt}`)
+      .select("id")
+      .maybeSingle();
+    if (updated) duplicatePostsUpdated += 1;
+  }
+
+  return { snapshotsInserted, duplicatePostsUpdated };
 }
 
 /**
@@ -360,16 +445,8 @@ export async function ingestNormalizedBatch(params: {
           media_types: post.mediaTypes,
           entities: post.entities,
           content_hash: contentHash,
-          latest_impressions: post.metrics.impressions,
-          latest_likes: post.metrics.likes,
-          latest_replies: post.metrics.replies,
-          latest_reposts: post.metrics.reposts,
-          latest_quotes: post.metrics.quotes,
-          latest_bookmarks: post.metrics.bookmarks,
-          latest_engagement: engagement.engagementTotal,
-          latest_metrics_observed_at: post.metrics.observedAt,
+          ...latestObservedMetrics(post, engagement),
           provenance: post.provenance,
-          updated_at: new Date().toISOString(),
         },
         { onConflict: "platform_id,external_id" }
       )
@@ -383,21 +460,7 @@ export async function ingestNormalizedBatch(params: {
 
     const postId = String(upsertedPost.id);
 
-    const { error: snapErr } = await db.from("post_metrics").insert({
-      post_id: postId,
-      observed_at: post.metrics.observedAt,
-      impressions: post.metrics.impressions,
-      likes: post.metrics.likes,
-      replies: post.metrics.replies,
-      reposts: post.metrics.reposts,
-      quotes: post.metrics.quotes,
-      bookmarks: post.metrics.bookmarks,
-      engagement_total: engagement.engagementTotal,
-      engagement_definition_version: engagement.definitionVersion,
-      source_provider: post.provenance.provider,
-      raw_metric_keys: post.metrics.rawMetricKeys,
-    });
-    if (!snapErr) snapshotsInserted += 1;
+    if (await appendPostMetrics(db, post, postId, engagement)) snapshotsInserted += 1;
 
     if (params.defaultTopicId) {
       await db.from("post_topics").upsert(

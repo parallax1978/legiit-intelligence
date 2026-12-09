@@ -4,10 +4,12 @@ import { useState } from "react";
 import Link from "next/link";
 import { Award, ExternalLink, Loader2, Search, Sparkles, UserPlus } from "lucide-react";
 import { formatNullableMetric, formatNullablePercent } from "@/lib/utils";
+import { PerformanceEvidenceList, type PerformanceSource } from "@/components/intelligence/performance-evidence";
 
 interface GraderResponse {
   found: boolean;
   liveIndexedNow?: boolean;
+  qualifiedExampleCount?: number;
   username?: string;
   message?: string;
   profile?: {
@@ -37,7 +39,8 @@ interface GraderResponse {
     positioningSummary: string;
     dominantHookStyle: string;
     contentStrengths: string[];
-    growthRecommendations: string[];
+    evidence: PerformanceSource[];
+    recommendationEvidence: Array<{ recommendation: string; sources: PerformanceSource[] }>;
   } | null;
   shareableCardUrl?: string;
   creatorReportUrl?: string;
@@ -92,7 +95,7 @@ export default function GraderPage() {
           Free X Username Grader
         </h1>
         <p className="text-sm sm:text-base text-[#475467] dark:text-[#98A2B3] max-w-2xl mx-auto">
-          Inspect deterministic engagement efficiency, outlier hit rate, and format diversity from
+          Inspect deterministic engagement efficiency, qualified standout examples, and format diversity from
           live public X data retrieved via xAI Grok <code>x_search</code>, paired with a clearly
           labeled Grok AI content assessment. Unobserved metrics stay strictly Unavailable.
         </p>
@@ -203,9 +206,9 @@ export default function GraderPage() {
                 </div>
               </div>
               <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
-                <div className="text-xs text-[#667085]">Outlier Hit Rate</div>
+                <div className="text-xs text-[#667085]">Qualified Examples</div>
                 <div className="mt-1 text-lg font-bold">
-                  {formatNullablePercent(result.grade.outlierHitRate)}
+                  {formatNullableMetric(result.qualifiedExampleCount)}
                 </div>
               </div>
             </div>
@@ -268,17 +271,23 @@ export default function GraderPage() {
                       <li key={idx}>{s}</li>
                     ))}
                   </ul>
+                  <PerformanceEvidenceList sources={result.aiAssessment.evidence} />
                 </div>
-                <div>
-                  <div className="font-semibold text-[#101828] dark:text-white mb-1.5">
-                    Actionable Growth Levers
+                {result.aiAssessment.recommendationEvidence.length > 0 && (
+                  <div>
+                    <div className="font-semibold text-[#101828] dark:text-white mb-1.5">
+                      What to try
+                    </div>
+                    <ul className="list-disc pl-4 space-y-3 text-[#475467] dark:text-[#98A2B3]">
+                      {result.aiAssessment.recommendationEvidence.map(({ recommendation, sources }) => (
+                        <li key={recommendation}>
+                          <p>{recommendation}</p>
+                          <PerformanceEvidenceList sources={sources} />
+                        </li>
+                      ))}
+                    </ul>
                   </div>
-                  <ul className="list-disc pl-4 space-y-1 text-[#475467] dark:text-[#98A2B3]">
-                    {result.aiAssessment.growthRecommendations.map((r, idx) => (
-                      <li key={idx}>{r}</li>
-                    ))}
-                  </ul>
-                </div>
+                )}
               </div>
             </div>
           )}

@@ -9,6 +9,8 @@ import {
   type UsernameGradeReport,
 } from "@/lib/scoring/engine";
 import { executePostSearch } from "@/lib/search/filters";
+import { applyIndexedOutlierEvidence, indexedPerformanceQualification } from "@/lib/search/performance";
+import type { PerformanceQualification } from "@/lib/intelligence/types";
 import type { ContentFormat, IndexedPostItem, ProfileRecord, TopicRecord } from "@/lib/supabase/types";
 
 export interface PostDetailBundle {
@@ -40,7 +42,7 @@ export async function getPostDetailById(idOrExternalId: string): Promise<PostDet
     .select(
       `
       id, external_id, author_external_id, text, content_format, post_type, language,
-      published_at, canonical_url, has_media, media_types,
+      published_at, canonical_url, provenance, has_media, media_types,
       latest_impressions, latest_likes, latest_replies, latest_reposts, latest_quotes,
       latest_bookmarks, latest_engagement, latest_metrics_observed_at,
       profiles!inner(id, external_id, username, display_name, profile_image_url, verified_type, followers_count, canonical_url, deletion_state, is_protected),
@@ -80,6 +82,7 @@ export async function getPostDetailById(idOrExternalId: string): Promise<PostDet
   const numOrNull = (v: unknown): number | null =>
     v === null || v === undefined ? null : Number(v);
 
+  const performanceQualification = indexedPerformanceQualification(row, String(authorRaw.username));
   const post: IndexedPostItem = {
     id: String(row.id),
     external_id: String(row.external_id),
@@ -109,7 +112,8 @@ export async function getPostDetailById(idOrExternalId: string): Promise<PostDet
       followers_count: numOrNull(authorRaw.followers_count),
       canonical_url: String(authorRaw.canonical_url),
     },
-    score: scoreRaw
+    performanceQualification,
+    score: applyIndexedOutlierEvidence(scoreRaw
       ? {
           formula_version: String(scoreRaw.formula_version),
           computed_at: String(scoreRaw.computed_at),
@@ -138,7 +142,7 @@ export async function getPostDetailById(idOrExternalId: string): Promise<PostDet
             ? (scoreRaw.missing_fields as string[])
             : [],
         }
-      : null,
+      : null, performanceQualification),
     topics: ptArr
       .map((pt) => {
         const entry = pt as {
@@ -240,7 +244,7 @@ export async function getCreatorDetailByUsername(
       contentFormat: p.content_format,
       impressions: p.latest_impressions,
       engagement: p.latest_engagement,
-      outlierScore: p.score?.outlier_score ?? null,
+      outlierScore: null,
     })),
   });
 
@@ -293,7 +297,10 @@ export async function getTopicDetailBySlug(
 
   const [{ data: trendRows }, topPostsRes] = await Promise.all([
     db.rpc("get_topic_trends", { p_window_hours: windowHours, p_limit: 100 }),
-    executePostSearch({ topic: slug, sortBy: "outlier_desc", limit: 20 }),
+    executePostSearch({
+      topic: slug, sortBy: "outlier_desc", limit: 20,
+      dateFrom: new Date(Date.now() - windowHours * 3_600_000).toISOString(),
+    }),
   ]);
 
   const matchedRow = Array.isArray(trendRows)
@@ -338,6 +345,7 @@ export interface LeaderboardEntry {
   bestOutlierScore: number | null;
   totalEngagement: number;
   canonicalUrl: string;
+  bestPost: { url: string; proof: PerformanceQualification };
 }
 
 export async function getPublicNicheLeaderboard(
@@ -346,15 +354,18 @@ export async function getPublicNicheLeaderboard(
 ): Promise<{ entries: LeaderboardEntry[]; coverageCaveat: string }> {
   const search = await executePostSearch({
     topic: topicSlug ?? "",
-    sortBy: "engagement_desc",
+    sortBy: "outlier_desc",
+    exceptionalOnly: true,
     limit: 50,
   });
 
   const byAuthor = new Map<string, LeaderboardEntry>();
   for (const post of search.items) {
+    const proof = post.performanceQualification;
+    if (!proof) continue;
     const existing = byAuthor.get(post.author.id);
     const eng = post.latest_engagement ?? 0;
-    const outlier = post.score?.outlier_score ?? null;
+    const outlier = proof.comparator?.multiple ?? null;
     if (!existing) {
       byAuthor.set(post.author.id, {
         profileId: post.author.id,
@@ -366,6 +377,7 @@ export async function getPublicNicheLeaderboard(
         bestOutlierScore: outlier,
         totalEngagement: eng,
         canonicalUrl: post.author.canonical_url,
+        bestPost: { url: post.canonical_url, proof },
       });
     } else {
       existing.indexedPostsCount += 1;
@@ -375,6 +387,7 @@ export async function getPublicNicheLeaderboard(
         (existing.bestOutlierScore === null || outlier > existing.bestOutlierScore)
       ) {
         existing.bestOutlierScore = outlier;
+        existing.bestPost = { url: post.canonical_url, proof };
       }
     }
   }

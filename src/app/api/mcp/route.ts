@@ -18,7 +18,7 @@ export const MCP_READ_ONLY_TOOLS = [
   {
     name: "search_posts",
     description:
-      "Read-only search of indexed public English X posts with deterministic outlier, velocity, and engagement filters.",
+      "Read-only search of indexed public English X posts, including verified standouts and observed engagement.",
     inputSchema: {
       type: "object",
       properties: {
@@ -29,7 +29,8 @@ export const MCP_READ_ONLY_TOOLS = [
           type: "string",
           enum: ["text", "image", "video", "link", "thread", "poll", "quote", "other"],
         },
-        minOutlier: { type: "number" },
+        minOutlier: { type: "number", description: "Minimum verified multiple of the creator’s baseline" },
+        exceptionalOnly: { type: "boolean", description: "Return only posts with verified exceptional performance evidence" },
         minEngagement: { type: "number" },
         sortBy: {
           type: "string",
@@ -191,6 +192,7 @@ export async function POST(request: Request) {
           engagement: item.latest_engagement,
           impressions: item.latest_impressions,
           score: item.score,
+          performance_qualification: item.performanceQualification ?? null,
         })),
         emptyReason: res.emptyReason,
         coverageCaveat: res.coverageCaveat,
@@ -276,6 +278,7 @@ export async function POST(request: Request) {
                       canonical_url: detail.post.canonical_url,
                       text: allowHydratedText ? detail.post.text : null,
                       score: detail.post.score,
+                      performance_qualification: detail.post.performanceQualification ?? null,
                       snapshots: detail.snapshots,
                     }
                   : { found: false, id: postId }

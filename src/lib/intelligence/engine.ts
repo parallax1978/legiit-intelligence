@@ -1390,13 +1390,15 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
               retrievedIds
             )
           : [];
-        const useArchive = archiveIds.length > 0;
-        const expanded = await Promise.all(alternates.map((query, index) =>
-          useArchive && index === alternates.length - 1
-            ? callLiveSearch("", 2, smallerCreatorsRequested, archiveIds, followUpWindowHours)
-            : callLiveSearch(query, 2, index === 0 || smallerCreatorsRequested, [],
-                widenSearchForExamples && index === alternates.length - 1 ? expansionWindowHours : requestedWindowHours)
-        ));
+        const expanded = await Promise.all(alternates.map(async (query, index) => {
+          const lastAngle = index === alternates.length - 1;
+          if (archiveIds.length && lastAngle) {
+            const rechecked = await callLiveSearch("", 2, smallerCreatorsRequested, archiveIds, followUpWindowHours);
+            if (rechecked.length || retrievalRequests >= maxSearchRequests) return rechecked;
+          }
+          return callLiveSearch(query, 2, index === 0 || smallerCreatorsRequested, [],
+            lastAngle ? followUpWindowHours : requestedWindowHours);
+        }));
         await checkTopicalRelevance(expanded.flat(), 2);
       }
       await initialComparison;

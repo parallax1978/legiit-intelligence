@@ -666,7 +666,7 @@ export class XaiGrokProvider implements SocialDataProvider {
     );
     const endAt = options.endTime ? Date.parse(options.endTime) : NaN;
     const performanceFocus = options.performanceGoal
-      ? `\nSearch for posts about the subject that received the strongest observed response. Prefer concrete examples and case studies, and use engagement filters when available without over-narrowing the keyword search. Rank posts with at least ${PERFORMANCE_RULES.views.absoluteFloor} observed views, ${PERFORMANCE_RULES.likes.absoluteFloor} observed likes, or ${PERFORMANCE_RULES.reposts.absoluteFloor} observed reposts first. These are discovery targets. Include other relevant leads if the tool result has limited metrics. A separate check will qualify the evidence. Copy the observed creator follower count when available.${options.performanceGoal === "smaller_creators"
+      ? `\nUse the supplied topic terms as the native query and prefer x_semantic_search for natural-language topics. Keep numeric targets and research instructions outside the tool's search text. When using a tool option for engagement ranking, keep the topic terms broad. From the retrieved posts, rank concrete examples with the strongest observed response first, such as ${PERFORMANCE_RULES.views.absoluteFloor} observed views, ${PERFORMANCE_RULES.likes.absoluteFloor} observed likes, or ${PERFORMANCE_RULES.reposts.absoluteFloor} observed reposts. Include other relevant leads if the tool result has limited metrics. A separate check will qualify the evidence. Copy the observed creator follower count when available.${options.performanceGoal === "smaller_creators"
         ? ` Seek independent accounts with up to ${SMALL_CREATOR_FOLLOWER_LIMIT} followers and disproportionate response. Keep promising posts from accounts whose audience size is unavailable for a separate profile check.`
         : " Seek posts from a range of creator sizes."}`
       : "";
@@ -687,7 +687,7 @@ STRICT DATA INTEGRITY RULES:
 - NEVER invent posts, IDs, handles, bios, or numbers.
 - Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.${performanceFocus}`,
       prompt: options.performanceGoal
-        ? `Find up to ${maxResults} recent English X posts with strong observed performance on this topic: ${cleanQuery}`
+        ? `Topic: ${cleanQuery}`
         : `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,
     });
 

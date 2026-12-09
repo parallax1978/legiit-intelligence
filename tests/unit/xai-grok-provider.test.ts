@@ -153,8 +153,9 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
       apiKey: MOCK_XAI_KEY,
       fetchFn: async (_input, init) => {
         const request = JSON.parse(String(init?.body));
-        expect(request.input).toContain("strong observed performance");
-        expect(request.instructions).toContain("engagement filters");
+        expect(request.input).toBe("Topic: Technical SEO");
+        expect(request.instructions).toContain("engagement ranking");
+        expect(request.instructions).toContain("Keep numeric targets and research instructions outside the tool's search text");
         expect(request.instructions).toContain("10000 observed views");
         expect(request.instructions).toContain("A separate check will qualify the evidence");
         expect(request.instructions).toContain("25000");

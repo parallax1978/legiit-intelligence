@@ -1,7 +1,11 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { getCurrentUserProfile } from "@/lib/auth/session";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { loadResearchHistory } from "@/lib/intelligence/research-history";
+import {
+  getResearchViewer,
+  researchOwnerFilter,
+} from "@/lib/intelligence/session-access";
 import { IntelligenceWorkspace } from "@/components/intelligence/intelligence-workspace";
 import type {
   AdaptiveIntelligenceReport,
@@ -14,62 +18,39 @@ import type {
 
 export const dynamic = "force-dynamic";
 
-async function loadSharedSession(slug: string) {
-  const db = createServiceRoleClient();
-  if (!db) return null;
+export const metadata: Metadata = {
+  title: "Research Report",
+  robots: { index: false, follow: false },
+};
 
-  const { data: sess } = await db
-    .from("research_sessions")
-    .select("*")
-    .eq("share_slug", slug)
-    .maybeSingle();
-
-  if (!sess) return null;
-
-  const { data: turns } = await db
-    .from("research_turns")
-    .select("*")
-    .eq("session_id", sess.id)
-    .order("turn_index", { ascending: true });
-
-  return { session: sess, turns: turns ?? [] };
-}
-
-export async function generateMetadata({
-  params,
-}: {
-  params: Promise<{ slug: string }>;
-}): Promise<Metadata> {
-  const { slug } = await params;
-  const bundle = await loadSharedSession(slug);
-  if (!bundle) return { title: "Research Report Not Found", robots: { index: false } };
-
-  const isSubstantive = Number(bundle.session.total_verified_sources ?? 0) >= 3;
-  return {
-    title: String(bundle.session.title),
-    description: String(bundle.session.latest_summary ?? "").slice(0, 160),
-    alternates: { canonical: `/research/${encodeURIComponent(slug)}` },
-    robots: isSubstantive ? { index: true, follow: true } : { index: false, follow: true },
-  };
-}
-
-export default async function SharedResearchReportPage({
+export default async function ResearchReportPage({
   params,
 }: {
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const bundle = await loadSharedSession(slug);
-  if (!bundle) notFound();
+  const { user, viewer } = await getResearchViewer();
+  const ownerFilter = researchOwnerFilter(viewer);
+  const db = createServiceRoleClient();
+  if (!db || !ownerFilter) notFound();
 
-  const user = await getCurrentUserProfile();
-  if (!bundle.session.is_public && (!user || user.id !== bundle.session.user_id)) {
-    notFound();
+  const isUuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(slug);
+  const { data: session } = await db
+    .from("research_sessions")
+    .select("id, business_context, turn_count")
+    .eq(isUuid ? "id" : "share_slug", slug)
+    .or(ownerFilter)
+    .maybeSingle();
+  if (!session) notFound();
+
+  const history = await loadResearchHistory(db, session.id, session.turn_count).catch(() => null);
+  if (!history) {
+    return <p className="research-shell research-space" role="status">Research history is temporarily unavailable.</p>;
   }
 
-  const hydratedTurns: ResearchTurnResult[] = bundle.turns.map((t) => ({
-    sessionId: String(bundle.session.id),
-    shareSlug: String(bundle.session.share_slug),
+  const hydratedTurns: ResearchTurnResult[] = history.turns.map((t) => ({
+    sessionId: history.containsRemovedSources ? "" : String(session.id),
+    shareSlug: String(session.id),
     turnId: String(t.id),
     turnIndex: Number(t.turn_index),
     userPrompt: String(t.user_prompt),
@@ -92,10 +73,9 @@ export default async function SharedResearchReportPage({
     <IntelligenceWorkspace
       mode="shared"
       isSignedIn={Boolean(user)}
-      initialSessionId={String(bundle.session.id)}
-      initialShareSlug={String(bundle.session.share_slug)}
+      initialSessionId={history.containsRemovedSources ? null : String(session.id)}
       initialTurns={hydratedTurns}
-      initialBusinessProfile={(bundle.session.business_context ?? null) as UserBusinessContext | null}
+      initialBusinessProfile={(session.business_context ?? null) as UserBusinessContext | null}
     />
   );
 }

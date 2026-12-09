@@ -1,0 +1,3 @@
+export const authField = "w-full rounded-xl border border-[#D0D5DD] bg-white px-3.5 py-2.5 text-sm text-[#101828] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#8A12DC] dark:border-[#344054] dark:bg-[#0B111E] dark:text-white";
+export const authButton = "inline-flex w-full items-center justify-center rounded-xl brand-gradient px-4 py-2.5 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#8A12DC] disabled:opacity-60";
+export const authLink = "font-medium text-[#7410B8] hover:underline dark:text-[#F472C4]";

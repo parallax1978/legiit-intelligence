@@ -9,15 +9,19 @@ import {
   ingestNormalizedBatch,
   recordProviderUsage,
   refreshTopicCounts,
+  type IngestionBatchSummary,
 } from "@/lib/ingestion/pipeline";
 import { classifyPostTopicsWithGrok } from "@/lib/ai/client";
 import { sendOpsAnomalyEmail, sendSavedSearchDigestEmail } from "@/lib/email/mailer";
 import { executePostSearch } from "@/lib/search/filters";
 import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
+import { filterRelevantDiscoveryPosts, sanitizeXSearchQuery } from "@/lib/intelligence/engine";
+import { claimLiveSearchQuery, completeLiveSearchQuery } from "@/lib/discovery/query-claim";
 
 interface LeasedJob {
   id: string;
   job_type: string;
+  created_by?: string | null;
   payload: Record<string, unknown>;
   attempts: number;
   max_attempts: number;
@@ -181,15 +185,110 @@ export async function runBoundedWorkerBatch(maxJobs = 5): Promise<WorkerBatchRes
   };
 }
 
+async function runDiscoverySearch(
+  db: NonNullable<ReturnType<typeof createServiceRoleClient>>,
+  params: {
+    query: string;
+    jobId: string;
+    agentType: string;
+    maxResults: number;
+    maxTurns: number;
+    cooldownHours: number;
+    topicId?: string | null;
+    sinceId?: string;
+  }
+) {
+  const query = sanitizeXSearchQuery(params.query);
+  if (!query) return null;
+
+  const provider = getSocialDataProvider("x");
+  const claim = await claimLiveSearchQuery(db, query);
+  if (!claim) return null;
+
+  const usageOptions = { jobId: params.jobId, agentType: params.agentType };
+  const startedAt = Date.now();
+  const search = await provider.searchPosts(query, {
+    maxResults: params.maxResults,
+    sinceId: params.sinceId,
+    maxTurns: params.maxTurns,
+    timeoutMs: 18_000,
+  }).catch(async (error: unknown) => {
+    await recordProviderUsage(
+      {
+        provider: "xai_grok",
+        endpoint: "/v1/responses#x_search",
+        operation: "xai_search_posts",
+        requestCount: 1,
+        recordsReturned: 0,
+        httpStatus: error instanceof ProviderError ? error.status : 502,
+        latencyMs: Date.now() - startedAt,
+        rateLimit: error instanceof ProviderError && error.rateLimit
+          ? error.rateLimit
+          : { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
+        estimatedCostUsd: 0,
+      },
+      usageOptions
+    );
+    throw error;
+  });
+
+  let ingested: IngestionBatchSummary = {
+    profilesUpserted: 0,
+    postsSeen: 0,
+    uniqueNewPosts: 0,
+    duplicatePostsUpdated: 0,
+    snapshotsInserted: 0,
+    scoresRecomputed: 0,
+    discoveredAuthorExternalIds: [],
+  };
+  const usageId = await recordProviderUsage(search.usage, usageOptions);
+  let matchedCount = 0;
+  try {
+    const relevantPosts = await filterRelevantDiscoveryPosts({
+      query,
+      posts: search.posts,
+      profiles: search.profiles,
+      jobId: params.jobId,
+    });
+    matchedCount = relevantPosts.length;
+    if (matchedCount > 0) {
+      const authorIds = new Set(relevantPosts.map((post) => post.authorExternalId));
+      ingested = await ingestNormalizedBatch({
+        profiles: search.profiles.filter((profile) => authorIds.has(profile.externalId)),
+        posts: relevantPosts,
+        defaultTopicId: params.topicId,
+      });
+      if (usageId) {
+        const { error } = await db.from("provider_usage").update({
+          unique_records_ingested: ingested.uniqueNewPosts,
+          duplicate_records_skipped: ingested.duplicatePostsUpdated,
+        }).eq("id", usageId);
+        if (error) console.error("Could not update discovery usage counts.", error.message);
+      }
+    }
+  } finally {
+    await completeLiveSearchQuery(db, claim, {
+      postsFetched: search.posts.length,
+      uniqueIngested: ingested.uniqueNewPosts,
+      costUsd: search.usage.estimatedCostUsd,
+      cooldownHours: ingested.uniqueNewPosts > 0
+        ? params.cooldownHours
+        : Math.max(params.cooldownHours, 12),
+    });
+  }
+
+  return { search, ingested, matchedCount };
+}
+
 async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>> {
   const db = createServiceRoleClient();
   if (!db) throw new Error("Supabase service client missing.");
 
   switch (job.job_type) {
     case "discovery_search": {
+      if (job.created_by) return { skipped: true, reason: "Private user query." };
       await assertCollectionAllowed();
       const policy = await getIntelligencePolicy();
-      const provider = getSocialDataProvider("x");
       const queryText = String(job.payload.query_text ?? "").trim();
       const discoveryQueryId = job.payload.discovery_query_id as string | undefined;
       const topicId = (job.payload.topic_id as string | null) ?? null;
@@ -201,66 +300,30 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
       if (!queryText) return { skipped: true, reason: "Empty discovery query" };
 
-      const normalizedQuery = queryText
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      const queryHash = crypto.createHash("sha256").update(normalizedQuery).digest("hex");
-
-      // Check query_dedupe_ledger to prevent repeating identical X searches within freshness window
-      const { data: ledgerRow } = await db
-        .from("query_dedupe_ledger")
-        .select("cooldown_until, executions_count")
-        .eq("query_hash", queryHash)
-        .maybeSingle();
-
-      if (ledgerRow && new Date(String(ledgerRow.cooldown_until)).getTime() > Date.now()) {
-        return {
-          skipped: true,
-          reason: "query_cooldown_active",
-          queryText,
-          cooldownUntil: ledgerRow.cooldown_until,
-        };
+      if (discoveryQueryId) {
+        const { data: definition, error } = await db
+          .from("discovery_queries")
+          .select("query_variant_type, status")
+          .eq("id", discoveryQueryId)
+          .maybeSingle();
+        if (error) throw new Error("Could not verify the discovery query.");
+        if (definition?.status !== "active" || definition.query_variant_type === "user_search_gap") {
+          return { skipped: true, reason: "Discovery query is private or no longer active." };
+        }
       }
 
-      const searchRes = await provider.searchPosts(queryText, {
+      const discovery = await runDiscoverySearch(db, {
+        query: queryText,
+        jobId: job.id,
+        agentType: "background_discovery",
         maxResults,
         sinceId,
         maxTurns: policy.maxSearchTurns,
+        cooldownHours: policy.discoveryCooldownHours,
+        topicId,
       });
-
-      const ingested = await ingestNormalizedBatch({
-        profiles: searchRes.profiles,
-        posts: searchRes.posts,
-        defaultTopicId: topicId,
-      });
-
-      await recordProviderUsage(searchRes.usage, {
-        uniqueRecordsIngested: ingested.uniqueNewPosts,
-        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
-        jobId: job.id,
-        agentType: "background_discovery",
-      });
-
-      // Record execution in query_dedupe_ledger using owner's configured discoveryCooldownHours
-      const cooldownHours =
-        ingested.uniqueNewPosts > 0
-          ? policy.discoveryCooldownHours
-          : Math.max(policy.discoveryCooldownHours * 2, 12);
-      await db.from("query_dedupe_ledger").upsert(
-        {
-          query_hash: queryHash,
-          normalized_query: normalizedQuery,
-          last_executed_at: new Date().toISOString(),
-          executions_count: Number(ledgerRow?.executions_count ?? 0) + 1,
-          last_posts_fetched: searchRes.posts.length,
-          last_unique_ingested: ingested.uniqueNewPosts,
-          last_cost_usd: searchRes.usage.estimatedCostUsd,
-          cooldown_until: new Date(Date.now() + cooldownHours * 3_600_000).toISOString(),
-        },
-        { onConflict: "query_hash" }
-      );
+      if (!discovery) return { skipped: true, reason: "query_ineligible_or_on_cooldown" };
+      const { search: searchRes, ingested, matchedCount } = discovery;
 
       // Update discovery query yield & next schedule window
       if (discoveryQueryId) {
@@ -312,13 +375,19 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
             job_type: "author_timeline",
             dedupe_key: `timeline:${externalUserId}:${new Date().toISOString().slice(0, 10)}`,
             priority: 45,
-            payload: { external_user_id: externalUserId, max_results: policy.maxResultsPerSearch },
+            payload: {
+              external_user_id: externalUserId,
+              max_results: policy.maxResultsPerSearch,
+              query_text: queryText,
+              topic_id: topicId,
+            },
           });
         }
       }
 
       return {
         fetched: searchRes.posts.length,
+        matched: matchedCount,
         uniqueNewPosts: ingested.uniqueNewPosts,
         duplicates: ingested.duplicatePostsUpdated,
         discoveredAuthors: ingested.discoveredAuthorExternalIds.length,
@@ -331,47 +400,36 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       const provider = getSocialDataProvider("x");
       const externalUserId = String(job.payload.external_user_id ?? "");
       const maxResults = Number(job.payload.max_results ?? 12);
-
-      const cleanHandle = externalUserId.startsWith("handle:")
-        ? externalUserId.slice("handle:".length)
-        : externalUserId;
-
-      // Enrich live follower count via x_user_search if not yet observed on this profile
-      const { data: existingProf } = await db
-        .from("profiles")
-        .select("followers_count")
-        .eq("external_id", externalUserId)
-        .maybeSingle();
-
-      const enrichedProfiles = [];
-      if (existingProf?.followers_count === null || existingProf?.followers_count === undefined) {
-        const lookup = await provider.lookupProfileByUsername(cleanHandle);
-        await recordProviderUsage(lookup.usage, {
-          uniqueRecordsIngested: lookup.profile ? 1 : 0,
-          jobId: job.id,
-          agentType: "background_creator_timeline",
-        });
-        if (lookup.profile && !lookup.profile.isProtected) {
-          enrichedProfiles.push(lookup.profile);
-        }
+      const query = String(job.payload.query_text ?? "").trim();
+      if (!externalUserId || !query) {
+        return { skipped: true, reason: "Missing creator or discovery topic." };
       }
-
       const timeline = await provider.getUserTimeline(externalUserId, { maxResults });
-      if (timeline.profile && enrichedProfiles.length === 0) {
-        enrichedProfiles.push(timeline.profile);
-      }
-
-      const ingested = await ingestNormalizedBatch({
-        profiles: enrichedProfiles,
-        posts: timeline.posts,
-      });
-
-      await recordProviderUsage(timeline.usage, {
-        uniqueRecordsIngested: ingested.uniqueNewPosts,
-        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
+      const usageId = await recordProviderUsage(timeline.usage, {
         jobId: job.id,
         agentType: "background_creator_timeline",
       });
+      const profiles = timeline.profile ? [timeline.profile] : [];
+      const relevantPosts = await filterRelevantDiscoveryPosts({
+        query,
+        posts: timeline.posts,
+        profiles,
+        jobId: job.id,
+      });
+      if (relevantPosts.length === 0) return { externalUserId, uniqueNewPosts: 0 };
+
+      const ingested = await ingestNormalizedBatch({
+        profiles,
+        posts: relevantPosts,
+        defaultTopicId: typeof job.payload.topic_id === "string" ? job.payload.topic_id : null,
+      });
+      if (usageId) {
+        const { error } = await db.from("provider_usage").update({
+          unique_records_ingested: ingested.uniqueNewPosts,
+          duplicate_records_skipped: ingested.duplicatePostsUpdated,
+        }).eq("id", usageId);
+        if (error) console.error("Could not update timeline usage counts.", error.message);
+      }
 
       return {
         externalUserId,
@@ -586,35 +644,55 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
     }
 
     case "alert_dispatch": {
-      const { data: searches } = await db
+      const dayStart = new Date();
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const today = dayStart.toISOString();
+      const weekStart = new Date(dayStart.getTime() - 6 * 86_400_000).toISOString();
+      const { data: searches, error } = await db
         .from("saved_searches")
-        .select("id, user_id, name, query_text, filters, sort_by, alert_frequency, last_alerted_at, user_profiles!inner(email, email_alerts_opt_in)")
+        .select("id, user_id, name, query_text, filters, sort_by, alert_frequency, last_alerted_at, user_profiles!inner(email_alerts_opt_in)")
         .eq("alert_enabled", true)
-        .neq("alert_frequency", "off")
+        .eq("user_profiles.email_alerts_opt_in", true)
+        .or([
+          `and(alert_frequency.eq.daily,or(last_alerted_at.is.null,last_alerted_at.lt.${today}))`,
+          `and(alert_frequency.eq.weekly,or(last_alerted_at.is.null,last_alerted_at.lt.${weekStart}))`,
+        ].join(","))
+        .order("last_alerted_at", { ascending: true, nullsFirst: true })
+        .order("created_at", { ascending: true })
         .limit(25);
+      if (error) throw new Error("Could not load scheduled email digests.");
 
       let sentCount = 0;
       for (const s of searches ?? []) {
-        const profile = Array.isArray(s.user_profiles)
-          ? s.user_profiles[0]
-          : s.user_profiles;
-        if (!profile?.email_alerts_opt_in || !profile?.email) continue;
+        const periodDays = s.alert_frequency === "weekly" ? 7 : 1;
+        const filters = (s.filters ?? {}) as Record<string, unknown>;
+        const savedFrom = typeof filters.dateFrom === "string" ? Date.parse(filters.dateFrom) : NaN;
+        const lastAlert = Date.parse(String(s.last_alerted_at ?? ""));
+        const dateFrom = new Date(Math.max(
+          Number.isFinite(lastAlert) ? lastAlert : Date.now() - periodDays * 86_400_000,
+          Number.isFinite(savedFrom) ? savedFrom : 0
+        )).toISOString();
 
         const searchResult = await executePostSearch({
-          ...(s.filters as Record<string, unknown>),
+          ...filters,
           q: s.query_text,
+          dateFrom,
           sortBy: s.sort_by,
           limit: 5,
         });
         if (searchResult.items.length === 0) continue;
 
+        const { data: auth, error: authError } = await db.auth.admin.getUserById(String(s.user_id));
+        if (authError || !auth.user?.email_confirmed_at || !auth.user.email) continue;
+
         const emailRes = await sendSavedSearchDigestEmail({
-          to: String(profile.email),
+          to: auth.user.email,
           searchName: String(s.name),
           posts: searchResult.items,
+          idempotencyKey: `saved-search-digest/${s.id}/${today.slice(0, 10)}`,
         });
 
-        await db.from("alerts").insert({
+        const { error: alertError } = await db.from("alerts").insert({
           user_id: s.user_id,
           saved_search_id: s.id,
           alert_type: "saved_search_digest",
@@ -626,69 +704,20 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
         if (emailRes.sent) {
           sentCount += 1;
-          await db
+          const { error: scheduleError } = await db
             .from("saved_searches")
             .update({ last_alerted_at: new Date().toISOString() })
             .eq("id", s.id);
+          if (scheduleError) throw new Error("Could not advance the sent digest schedule.");
         }
+        if (alertError) console.error("Could not record digest delivery.", alertError.message);
       }
 
       return { digestsSent: sentCount };
     }
 
-    case "agent_follow_up_lead": {
-      await assertCollectionAllowed();
-      const leadTopic = String(job.payload.lead_topic ?? "").trim();
-      if (!leadTopic) return { skipped: true };
-
-      const normalizedLead = leadTopic
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      const leadHash = crypto.createHash("sha256").update(normalizedLead).digest("hex");
-      const { data: ledgerRow } = await db
-        .from("query_dedupe_ledger")
-        .select("cooldown_until, executions_count")
-        .eq("query_hash", leadHash)
-        .maybeSingle();
-
-      if (ledgerRow && new Date(String(ledgerRow.cooldown_until)).getTime() > Date.now()) {
-        return { skipped: true, reason: "query_cooldown_active", leadTopic };
-      }
-
-      const provider = getSocialDataProvider("x");
-      const searchRes = await provider.searchPosts(leadTopic, { maxResults: 8, maxTurns: 1 });
-      const ingested = await ingestNormalizedBatch({
-        profiles: searchRes.profiles,
-        posts: searchRes.posts,
-      });
-      await recordProviderUsage(searchRes.usage, {
-        uniqueRecordsIngested: ingested.uniqueNewPosts,
-        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
-        jobId: job.id,
-        agentType: "background_follow_up_lead",
-      });
-      await db.from("query_dedupe_ledger").upsert(
-        {
-          query_hash: leadHash,
-          normalized_query: normalizedLead,
-          last_executed_at: new Date().toISOString(),
-          executions_count: Number(ledgerRow?.executions_count ?? 0) + 1,
-          last_posts_fetched: searchRes.posts.length,
-          last_unique_ingested: ingested.uniqueNewPosts,
-          last_cost_usd: searchRes.usage.estimatedCostUsd,
-          cooldown_until: new Date(Date.now() + 12 * 3_600_000).toISOString(),
-        },
-        { onConflict: "query_hash" }
-      );
-      return {
-        leadTopic,
-        fetched: searchRes.posts.length,
-        uniqueNewPosts: ingested.uniqueNewPosts,
-        discoveredAuthors: ingested.discoveredAuthorExternalIds.length,
-      };
-    }
+    case "agent_follow_up_lead":
+      return { skipped: true, reason: "Private user research follow-up." };
 
     case "agent_emerging_topics":
     case "agent_opportunity_scout":

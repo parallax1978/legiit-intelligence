@@ -1,19 +1,23 @@
 # Legiit Intelligence
 
-**Autonomous, AI-powered social media intelligence & research platform** — built on the **xAI Grok API (`api.x.ai` + native `x_search`)**, **Supabase Postgres 17**, and **Next.js 15** on **Vercel**.
+Legiit Intelligence helps creators, marketers, and business owners find trends in their industry, decide what to create next, and learn from standout posts on X. Each research brief includes links to original posts and explains where the available evidence is limited.
 
-**Live Production URL**: https://legiit-intelligence.vercel.app
+Start on the [production site](https://legiit-intelligence.vercel.app/). Choose a goal and give it an industry or topic. Add an audience if it helps. Continue the conversation in the brief or reopen it from My research. Research and business context stay private.
 
-## What Legiit Intelligence Does
-Instead of making you manually track competitors, scroll through raw post feeds, or configure watchlists, Legiit Intelligence runs an **autonomous multi-step Grok research engine**:
-1. **Natural-Language Primary Interface**: Ask complex research questions (*"What controversial opinions about AI are going viral right now?"*, *"Find SEO topics generating unusually high engagement this week"*, *"I run an SEO marketplace targeting business owners — what should I post today?"*).
-2. **Multi-Step Agentic Investigation**: Interprets intent -> checks prior verified DB knowledge -> runs multi-query live Grok `x_search` -> enforces a **non-negotiable semantic relevance gate** (rejecting hashtag spam and off-topic posts before ranking) -> automatically refines weak searches -> discovers previously unknown creators -> deduplicates & expands the database -> synthesizes an adaptive intelligence report with supporting canonical `x.com` source links.
-3. **Conversational Follow-Ups**: Continue investigating in multi-turn sessions (`/research`, `/research/[slug]` shareable reports), drill into subtopics, find smaller creators, or turn verified research directly into original X threads, Facebook posts, LinkedIn posts, or short-form video scripts.
-4. **Immediately Useful Homepage & Autonomous Background Agents**: Background intelligence agents continuously scout emerging topics, recurring hooks, controversial discussions, and content opportunities on schedule so every visitor and new user gets live actionable intelligence with zero setup.
-5. **Verified Facts vs. AI Assessments**: Preserves deterministic scoring (`v1.0.0`) wherever numerical metrics exist, labels unobserved metrics strictly as `Unavailable` (never fabricated), and visually separates observed facts from clearly badged AI interpretations.
+## Development
 
-## Architecture
-- **Exclusive Provider (`XAI_API_KEY`)**: Zero Official X API (`api.x.com`) or OpenAI dependencies.
-- **Free Public Launch**: Zero billing, payments, checkout, or Stripe. English only.
-- **Deferred Platforms**: Facebook, Instagram, TikTok, and YouTube remain visibly marked **In Development** with zero fabricated results.
-- **Security**: Postgres RLS across all 34 tables, server-side admin RBAC (`info@superstarseo.com`), SHA-256 scoped REST/MCP tokens, `<untrusted_post>` prompt-injection isolation, and 24-hour tombstone deletion propagation.
+The application uses Next.js on Vercel, Supabase Postgres and Auth, and xAI Grok with native `x_search`. Background jobs find new public sources and publish evidence-backed briefings. The customer experience is free.
+
+Use Node 22 and pnpm 10. From the checkout, run:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+Run `pnpm verify:all` for typecheck, lint, unit and integration tests, and the production build. Run `pnpm test:e2e` for the desktop and mobile browser suite after installing Chromium through Playwright or setting `PLAYWRIGHT_CHROME_PATH` to a compatible browser.
+
+- [Product specification](docs/SPEC.md)
+- [Release verification and database rollout](docs/RESEARCH_RELEASE.md)
+- [Evidence and cost controls](docs/RESEARCH_EVIDENCE.md)
+- [Operations and authentication](docs/RUNBOOK.md)

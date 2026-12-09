@@ -3,6 +3,35 @@ import { XaiGrokProvider } from "@/lib/providers/xai-grok/client";
 import { ProviderError } from "@/lib/providers/types";
 
 const MOCK_XAI_KEY = "xai-test-key-1234567890abcdef";
+const POST_TIME = Date.now() - 3_600_000;
+const snowflakeId = (time: number, sequence = 1n) =>
+  (((BigInt(time) - 1_288_834_974_657n) << 22n) + sequence).toString();
+const SEO_POST_ID = snowflakeId(POST_TIME);
+
+function samplePost(id: string) {
+  return {
+    external_id: id,
+    url: `https://x.com/seoexpert/status/${id}`,
+    author_username: "seoexpert",
+    text: "Technical SEO audits still outperform generic content calendars.",
+    language: "en",
+  };
+}
+
+function providerWithPosts(
+  posts: ReturnType<typeof samplePost>[],
+  citations: string[],
+  unavailableIds?: string[]
+) {
+  return new XaiGrokProvider({
+    apiKey: MOCK_XAI_KEY,
+    fetchFn: async () => Response.json({
+      output_text: JSON.stringify({ posts, unavailable_ids: unavailableIds }),
+      citations,
+      usage: { server_side_tool_usage_details: { x_posts_fetched: posts.length } },
+    }),
+  });
+}
 
 describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
   it("enforces tool_choice=required + strict JSON schema, cross-checks citations, filters non-English, and keeps unobserved metrics NULL", async () => {
@@ -27,20 +56,20 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
                     annotations: [
                       {
                         type: "url_citation",
-                        url: "https://x.com/i/status/1899999999999999001",
+                        url: `https://x.com/i/status/${SEO_POST_ID}`,
                       },
                     ],
                     text: JSON.stringify({
                       posts: [
                         {
-                          external_id: "1899999999999999001",
-                          url: "https://x.com/seoexpert/status/1899999999999999001",
+                          external_id: SEO_POST_ID,
+                          url: `https://x.com/seoexpert/status/${SEO_POST_ID}`,
                           author_username: "seoexpert",
                           author_display_name: "SEO Expert",
                           author_bio: "Technical SEO consultant",
                           author_followers_count: null,
                           text: "Technical SEO audits still outperform generic content calendars.",
-                          published_at: "2026-12-08T12:00:00Z",
+                          published_at: null,
                           language: "en",
                           content_format: "text",
                           post_type: "original",
@@ -53,16 +82,15 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
                         },
                         {
                           // Non-English must be filtered
-                          external_id: "1899999999999999002",
-                          url: "https://x.com/esuser/status/1899999999999999002",
+                          external_id: snowflakeId(POST_TIME, 2n),
+                          url: `https://x.com/esuser/status/${snowflakeId(POST_TIME, 2n)}`,
                           author_username: "esuser",
                           text: "Hola mundo SEO",
                           language: "es",
                         },
                         {
-                          // Uncited ID must be dropped when citations are present
-                          external_id: "1899999999999999999",
-                          url: "https://x.com/fake/status/1899999999999999999",
+                          external_id: snowflakeId(POST_TIME, 3n),
+                          url: `https://x.com/fake/status/${snowflakeId(POST_TIME, 3n)}`,
                           author_username: "fake",
                           text: "Uncited post",
                           language: "en",
@@ -86,15 +114,52 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
     const res = await provider.searchPosts("SEO audits");
     expect(res.posts).toHaveLength(1);
     expect(res.filteredNonEnglishCount).toBe(1);
-    expect(res.posts[0]?.externalId).toBe("1899999999999999001");
-    expect(res.posts[0]?.canonicalUrl).toBe(
-      "https://x.com/seoexpert/status/1899999999999999001"
-    );
+    expect(res.posts[0]?.externalId).toBe(SEO_POST_ID);
+    const citationUrl = `https://x.com/i/status/${SEO_POST_ID}`;
+    expect(res.posts[0]?.canonicalUrl).toBe(citationUrl);
+    expect(res.posts[0]?.provenance.citationUrl).toBe(citationUrl);
+    expect(res.posts[0]?.publishedAt).toBe(new Date(POST_TIME).toISOString());
     expect(res.posts[0]?.metrics.replies).toBeNull();
     expect(res.posts[0]?.metrics.bookmarks).toBeNull();
     expect(res.posts[0]?.metrics.likes).toBe(112);
     expect(res.usage.provider).toBe("xai_grok");
     expect(res.usage.estimatedCostUsd).toBeCloseTo(0.062289, 5);
+  });
+
+  it.each([
+    { citations: [] },
+    { citations: [`https://example.com/https://x.com/seoexpert/status/${SEO_POST_ID}`] },
+    { citations: [`https://x.com/anotherauthor/status/${SEO_POST_ID}`, `https://x.com/i/status/${SEO_POST_ID}`] },
+  ])("does not accept unverifiable citations ($citations)", async ({ citations }) => {
+    const provider = providerWithPosts([samplePost(SEO_POST_ID)], citations);
+    const result = await provider.searchPosts("Technical SEO");
+    expect(result.posts).toEqual([]);
+    expect(result.profiles).toEqual([]);
+    expect(result.usage.xPostsFetched).toBe(1);
+  });
+
+  it("uses date and cursor bounds for search results", async () => {
+    const future = snowflakeId(Date.now() + 3_600_000);
+    const second = snowflakeId(POST_TIME + 1);
+    const third = snowflakeId(POST_TIME + 2);
+    const posts = [SEO_POST_ID, second, third, future].map(samplePost);
+    const provider = providerWithPosts(posts, posts.map((post) => post.url));
+
+    const result = await provider.searchPosts("Technical SEO", { sinceId: SEO_POST_ID });
+    expect(result.posts.map((post) => post.externalId)).toEqual([second, third]);
+    expect(result.newestId).toBe(third);
+    expect(result.oldestId).toBe(second);
+  });
+
+  it("refreshes only requested cited posts and does not infer deletions from model output", async () => {
+    const unrequested = snowflakeId(POST_TIME, 2n);
+    const missing = snowflakeId(POST_TIME, 3n);
+    const posts = [SEO_POST_ID, unrequested].map(samplePost);
+    const provider = providerWithPosts(posts, posts.map((post) => post.url), [missing, SEO_POST_ID]);
+
+    const result = await provider.batchLookupPosts([SEO_POST_ID, missing]);
+    expect(result.posts.map((post) => post.externalId)).toEqual([SEO_POST_ID]);
+    expect(result.unavailablePostIds).toEqual([]);
   });
 
   it("rejects memorized profile responses when x_users_fetched is 0 and accepts live x_user_search profiles", async () => {

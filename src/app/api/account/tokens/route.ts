@@ -102,11 +102,16 @@ export async function DELETE(request: Request) {
     const db = createServiceRoleClient();
     if (!db) return NextResponse.json({ error: "Database unavailable." }, { status: 503 });
 
-    await db
+    const { data: revoked, error } = await db
       .from("api_tokens")
       .update({ revoked_at: new Date().toISOString() })
       .eq("id", id)
-      .eq("user_id", user.id);
+      .eq("user_id", user.id)
+      .select("id")
+      .maybeSingle();
+
+    if (error) return NextResponse.json({ error: "Unable to revoke token." }, { status: 500 });
+    if (!revoked) return NextResponse.json({ error: "Token not found." }, { status: 404 });
 
     await db.from("audit_events").insert({
       actor_user_id: user.id,

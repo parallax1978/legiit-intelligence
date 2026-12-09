@@ -88,6 +88,7 @@ export interface NormalizedPost {
     provider: string;
     endpoint: string;
     fetchedAt: string;
+    citationUrl?: string;
   };
 }
 

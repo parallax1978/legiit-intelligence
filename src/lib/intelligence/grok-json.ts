@@ -57,6 +57,8 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
   userId?: string | null;
   sessionId?: string | null;
   agentType?: string | null;
+  jobId?: string | null;
+  timeoutMs?: number;
   cacheKey?: {
     contentHash: string;
     promptVersion: string;
@@ -107,6 +109,7 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
             user_id: params.userId ?? null,
             session_id: params.sessionId ?? null,
             agent_type: params.agentType ?? null,
+            job_id: params.jobId ?? null,
           });
           return {
             data: parsed.data,
@@ -148,6 +151,7 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
       ],
     }),
     cache: "no-store",
+    signal: AbortSignal.timeout(params.timeoutMs ?? 25_000),
   });
 
   const latencyMs = Date.now() - started;
@@ -213,6 +217,7 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
         user_id: params.userId ?? null,
         session_id: params.sessionId ?? null,
         agent_type: params.agentType ?? null,
+        job_id: params.jobId ?? null,
       });
     } catch {
       // Never block research on telemetry insert

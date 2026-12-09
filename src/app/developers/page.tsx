@@ -36,8 +36,8 @@ export default function DevelopersPage() {
         </div>
         <p className="text-sm text-[#475467] dark:text-[#D0D5DD]">
           Create scoped API tokens from your{" "}
-          <Link href="/account" className="text-[#8A12DC] dark:text-[#F472C4] underline">
-            Account settings
+          <Link href="/account/tokens" className="text-[#8A12DC] dark:text-[#F472C4] underline">
+            Developer tokens
           </Link>
           . Supported read-only scopes: <code>search:read</code>, <code>creators:read</code>,{" "}
           <code>trends:read</code>, <code>posts:read</code>, <code>mcp:read</code>.

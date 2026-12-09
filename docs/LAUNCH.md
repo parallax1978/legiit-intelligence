@@ -1,5 +1,7 @@
 # Launch Gates & Mandatory Acceptance Tests — Legiit Intelligence
 
+These were the original acceptance criteria. See [the current release gates](RESEARCH_RELEASE.md).
+
 ## Architecture & Launch Gates
 1. **xAI Grok Exclusive Engine (`XAI_API_KEY`)**: All live X discovery (`api.x.ai/v1/responses` + `x_search`) and agentic intelligence analysis (`api.x.ai/v1/chat/completions`) run solely on xAI Grok with zero Official X API (`api.x.com`, `X_BEARER_TOKEN`) or OpenAI dependencies.
 2. **Self-Expanding Database (`0001`–`0007`)**: All 34 Postgres tables live on Supabase with RLS enabled on every table (`research_sessions`, `research_turns`, `intelligence_briefings`, `user_business_profiles` plus core index, scoring, queue, and compliance tables).

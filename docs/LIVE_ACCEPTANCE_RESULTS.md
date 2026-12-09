@@ -1,5 +1,7 @@
 # Legiit Intelligence — Live Production Verification & Cost Telemetry Report
 
+These are historical measurements from the previous product version. See [the current release gates](RESEARCH_RELEASE.md) for live verification of the redesign.
+
 - **Production URL**: `https://legiit-intelligence.vercel.app`
 - **Engine**: Exclusive xAI Grok API (`https://api.x.ai`, model `grok-4.20-0309-non-reasoning`, native `x_search` via `/v1/responses` + structured analysis via `/v1/chat/completions`)
 - **Active Policy Preset**: `Deep Intelligence` (`initialSearchQueries: 2`, `maxSearchTurns: 1`, `maxResultsPerSearch: 10`, `minVerifiedSources: 8`, `dbSufficiencyMinSources: 8`, `dbFreshnessHours: 48`, `semanticCacheTtlHours: 4`, `agentRefreshHours: 3`, `discoveryIntervalHours: 4`, `maxJobsPerCron: 4`, configurable live in `/admin`)

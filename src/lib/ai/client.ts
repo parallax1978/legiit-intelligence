@@ -224,13 +224,14 @@ async function callGrokJson<T>(params: {
   };
 }
 
-const nullableOptNum = z
+const nullableOptPositiveNum = z
   .union([z.number(), z.string(), z.null()])
   .optional()
   .transform((v) => {
     if (v === null || v === undefined || v === "") return undefined;
     const n = typeof v === "number" ? v : Number(v);
-    return Number.isFinite(n) && n >= 0 ? n : undefined;
+    // Grok often emits 0 to mean "unset"; treat <= 0 as no filter so NULL/positive rows aren't excluded
+    return Number.isFinite(n) && n > 0 ? n : undefined;
   });
 
 const nullableOptSignedNum = z
@@ -239,7 +240,7 @@ const nullableOptSignedNum = z
   .transform((v) => {
     if (v === null || v === undefined || v === "") return undefined;
     const n = typeof v === "number" ? v : Number(v);
-    return Number.isFinite(n) ? n : undefined;
+    return Number.isFinite(n) && n !== 0 ? n : undefined;
   });
 
 const SORT_BY_MAP: Record<
@@ -302,12 +303,12 @@ const TranslatedFiltersSchema = z.object({
         ["original", "reply", "quote", "repost"].includes(c) ? c : ""
       ) as "" | "original" | "reply" | "quote" | "repost";
     }),
-  minFollowers: nullableOptNum,
-  maxFollowers: nullableOptNum,
-  minViews: nullableOptNum,
-  minLikes: nullableOptNum,
-  minEngagement: nullableOptNum,
-  minOutlier: nullableOptNum,
+  minFollowers: nullableOptPositiveNum,
+  maxFollowers: nullableOptPositiveNum,
+  minViews: nullableOptPositiveNum,
+  minLikes: nullableOptPositiveNum,
+  minEngagement: nullableOptPositiveNum,
+  minOutlier: nullableOptPositiveNum,
   minVelocity: nullableOptSignedNum,
   sortBy: z
     .string()
@@ -322,22 +323,19 @@ const TranslatedFiltersSchema = z.object({
 });
 
 const GroundedSummarySchema = z.object({
-  summary: z.string().max(1800),
+  summary: z.string().transform((s) => s.slice(0, 1800)),
   keyFindings: z
-    .array(z.string().max(320))
-    .max(8)
+    .array(z.string().transform((s) => s.slice(0, 320)))
     .optional()
-    .default([]),
+    .transform((arr) => (arr ?? []).slice(0, 6)),
   citedPostIds: z
-    .array(z.string().max(80))
-    .max(15)
+    .array(z.string().transform((s) => s.slice(0, 80)))
     .optional()
-    .default([]),
+    .transform((arr) => (arr ?? []).slice(0, 15)),
   caveats: z
-    .array(z.string().max(300))
-    .max(6)
+    .array(z.string().transform((s) => s.slice(0, 300)))
     .optional()
-    .default([]),
+    .transform((arr) => (arr ?? []).slice(0, 6)),
 });
 
 export interface GroundedResearchResponse {
@@ -525,10 +523,20 @@ Return strict JSON: {summary, keyFindings, citedPostIds, caveats}.`,
 }
 
 const CreatorAssessmentSchema = z.object({
-  positioningSummary: z.string().max(600),
-  contentStrengths: z.array(z.string().max(220)).max(4).optional(),
-  growthRecommendations: z.array(z.string().max(220)).max(4).optional(),
-  dominantHookStyle: z.string().max(180).optional(),
+  positioningSummary: z.string().transform((s) => s.slice(0, 900)),
+  contentStrengths: z
+    .array(z.string().transform((s) => s.slice(0, 280)))
+    .optional()
+    .transform((arr) => (arr ?? []).slice(0, 4)),
+  growthRecommendations: z
+    .array(z.string().transform((s) => s.slice(0, 280)))
+    .optional()
+    .transform((arr) => (arr ?? []).slice(0, 4)),
+  dominantHookStyle: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((s) => (s ?? "Mixed informative & tactical").slice(0, 220)),
 });
 
 export interface CreatorAiAssessment {

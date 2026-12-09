@@ -23,7 +23,7 @@ export async function GET() {
         coverage,
         jobsSummary: {},
         recentJobs: [],
-        usageSummary: { xEstimatedUsd: 0, openaiEstimatedUsd: 0, totalRequests: 0 },
+        usageSummary: { xaiSearchUsd: 0, xaiAiUsd: 0, totalXaiUsd: 0, totalRequests: 0 },
         recentUsage: [],
         discoveryQueries: [],
         featureFlags: [],
@@ -88,14 +88,18 @@ export async function GET() {
       jobsSummary[st] = (jobsSummary[st] ?? 0) + 1;
     }
 
-    let xEstimatedUsd = 0;
-    let openaiEstimatedUsd = 0;
+    let xaiSearchUsd = 0;
+    let xaiAiUsd = 0;
     let totalReturned = 0;
     let totalUniqueIngested = 0;
     for (const u of usage ?? []) {
       const cost = Number(u.estimated_cost_usd ?? 0);
-      if (u.provider === "x_official" || u.provider === "xai_grok") xEstimatedUsd += cost;
-      if (u.provider === "openai") openaiEstimatedUsd += cost;
+      const endpoint = String(u.endpoint ?? "");
+      if (endpoint.includes("/v1/responses")) {
+        xaiSearchUsd += cost;
+      } else {
+        xaiAiUsd += cost;
+      }
       totalReturned += Number(u.records_returned ?? 0);
       totalUniqueIngested += Number(u.unique_records_ingested ?? 0);
     }
@@ -107,8 +111,9 @@ export async function GET() {
       jobsSummary,
       recentJobs: jobs ?? [],
       usageSummary: {
-        xEstimatedUsd: Number(xEstimatedUsd.toFixed(4)),
-        openaiEstimatedUsd: Number(openaiEstimatedUsd.toFixed(4)),
+        xaiSearchUsd: Number(xaiSearchUsd.toFixed(4)),
+        xaiAiUsd: Number(xaiAiUsd.toFixed(4)),
+        totalXaiUsd: Number((xaiSearchUsd + xaiAiUsd).toFixed(4)),
         totalRequests: (usage ?? []).length,
         totalReturned,
         totalUniqueIngested,

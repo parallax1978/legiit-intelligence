@@ -15,8 +15,8 @@ export default async function AccountPage() {
           Sign in to manage your account
         </h1>
         <p className="text-sm text-[#475467] dark:text-[#98A2B3]">
-          Connect your X account via official OAuth 2.0 PKCE, manage scoped REST/MCP tokens,
-          and inspect your free research quotas.
+          Track your own public X handle via xAI Grok <code>x_search</code>, manage scoped REST/MCP
+          tokens, and inspect your free research quotas.
         </p>
         <Link
           href="/auth/login"
@@ -40,7 +40,7 @@ export default async function AccountPage() {
         db
           .from("private_account_metrics")
           .select(
-            "id, external_post_id, post_text_excerpt, impressions, likes, url_link_clicks, user_profile_clicks, metric_scope, authorized_fields"
+            "id, external_post_id, post_text_excerpt, impressions, likes, replies, reposts, bookmarks, url_link_clicks, user_profile_clicks, metric_scope, authorized_fields"
           )
           .eq("user_id", user.id)
           .order("published_at", { ascending: false })
@@ -57,7 +57,7 @@ export default async function AccountPage() {
     <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-8">
       <AccountDashboard
         user={user}
-        xOAuthConfigured={caps.xOAuthConfigured}
+        xaiConfigured={caps.xaiConfigured}
         connectedAccounts={(accounts ?? []) as never[]}
         privateMetrics={(metrics ?? []) as never[]}
         initialTokens={(tokens ?? []) as never[]}

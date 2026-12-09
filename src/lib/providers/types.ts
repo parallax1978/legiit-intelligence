@@ -8,7 +8,7 @@ export interface ProviderRateLimitInfo {
 }
 
 export interface ProviderUsageEvent {
-  provider: "x_official" | "xai_grok";
+  provider: "xai_grok";
   endpoint: string;
   operation: string;
   requestCount: number;
@@ -193,7 +193,7 @@ export class ProviderError extends Error {
 export class PlatformInDevelopmentError extends ProviderError {
   constructor(platform: PlatformSlug) {
     super({
-      message: `${platform} integration is currently In Development. Only official X API v2 is live at launch.`,
+      message: `${platform} integration is currently In Development. Only X (powered by xAI Grok x_search) is live at launch.`,
       status: 501,
       code: "PLATFORM_IN_DEVELOPMENT",
       retryable: false,

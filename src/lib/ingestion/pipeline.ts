@@ -32,12 +32,8 @@ export async function assertCollectionAllowed(): Promise<void> {
   if (!caps.collectionEnvEnabled) {
     reasons.push("COLLECTION_ENABLED environment flag is false.");
   }
-  if (!caps.dataProviderConfigured) {
-    reasons.push(
-      caps.provider === "xai_grok"
-        ? "XAI_API_KEY is not configured."
-        : "X_BEARER_TOKEN is not configured."
-    );
+  if (!caps.xaiConfigured) {
+    reasons.push("XAI_API_KEY is not configured.");
   }
   const db = createServiceRoleClient();
   if (!db) {
@@ -57,7 +53,7 @@ export async function assertCollectionAllowed(): Promise<void> {
     reasons.push("Emergency Stop is active.");
   }
   if (!map.get("rights_verified")?.verified) {
-    reasons.push("Owner has not marked X API data-use rights as verified.");
+    reasons.push("Owner has not marked xAI Grok data-use rights as verified.");
   }
   if (!map.get("collection_enabled")?.enabled) {
     reasons.push("Owner collection master switch is disabled in Admin.");
@@ -91,6 +87,41 @@ export async function recordProviderUsage(
   });
 }
 
+export async function refreshTopicCounts(topicIds: string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(topicIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return;
+  const db = createServiceRoleClient();
+  if (!db) return;
+
+  const cutoffIso = new Date(Date.now() - 7 * 86_400_000).toISOString();
+
+  for (const topicId of uniqueIds) {
+    const { data: rows } = await db
+      .from("post_topics")
+      .select("post_id, posts!inner(author_profile_id, deletion_state, published_at)")
+      .eq("topic_id", topicId)
+      .eq("posts.deletion_state", "active")
+      .gte("posts.published_at", cutoffIso);
+
+    const postIds = new Set<string>();
+    const creatorIds = new Set<string>();
+    for (const row of rows ?? []) {
+      postIds.add(String(row.post_id));
+      const p = Array.isArray(row.posts) ? row.posts[0] : row.posts;
+      if (p?.author_profile_id) creatorIds.add(String(p.author_profile_id));
+    }
+
+    await db
+      .from("topics")
+      .update({
+        post_count_7d: postIds.size,
+        creator_count_7d: creatorIds.size,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", topicId);
+  }
+}
+
 export interface IngestionBatchSummary {
   profilesUpserted: number;
   postsSeen: number;
@@ -103,10 +134,11 @@ export interface IngestionBatchSummary {
 
 /**
  * Idempotent ingestion pipeline:
- * - Upserts profiles & appends profile_metrics snapshot.
+ * - Upserts profiles (preserving previously verified non-null metadata when a later search omits it) & appends profile_metrics snapshot.
  * - Upserts posts keyed by (platform_id, external_id) so repeated ingestion NEVER duplicates posts.
  * - Appends timestamped post_metrics snapshot with NULL preserved for unavailable fields.
  * - Recomputes deterministic scores from persisted snapshots & author baselines.
+ * - Updates 7-day topic post & creator counts.
  */
 export async function ingestNormalizedBatch(params: {
   profiles: NormalizedProfile[];
@@ -138,7 +170,9 @@ export async function ingestNormalizedBatch(params: {
 
     const { data: existing } = await db
       .from("profiles")
-      .select("id, deletion_state")
+      .select(
+        "id, deletion_state, display_name, bio, verified_type, profile_image_url, followers_count, following_count, post_count, listed_count, account_created_at"
+      )
       .eq("platform_id", platformId)
       .eq("external_id", profile.externalId)
       .maybeSingle();
@@ -148,6 +182,31 @@ export async function ingestNormalizedBatch(params: {
       continue;
     }
 
+    const mergedFollowers =
+      profile.followersCount !== null
+        ? profile.followersCount
+        : existing?.followers_count !== null && existing?.followers_count !== undefined
+          ? Number(existing.followers_count)
+          : null;
+    const mergedFollowing =
+      profile.followingCount !== null
+        ? profile.followingCount
+        : existing?.following_count !== null && existing?.following_count !== undefined
+          ? Number(existing.following_count)
+          : null;
+    const mergedPosts =
+      profile.postCount !== null
+        ? profile.postCount
+        : existing?.post_count !== null && existing?.post_count !== undefined
+          ? Number(existing.post_count)
+          : null;
+    const mergedListed =
+      profile.listedCount !== null
+        ? profile.listedCount
+        : existing?.listed_count !== null && existing?.listed_count !== undefined
+          ? Number(existing.listed_count)
+          : null;
+
     const { data: upserted, error } = await db
       .from("profiles")
       .upsert(
@@ -155,18 +214,18 @@ export async function ingestNormalizedBatch(params: {
           platform_id: platformId,
           external_id: profile.externalId,
           username: profile.username,
-          display_name: profile.displayName,
-          bio: profile.bio,
-          verified_type: profile.verifiedType,
-          profile_image_url: profile.profileImageUrl,
+          display_name: profile.displayName ?? existing?.display_name ?? null,
+          bio: profile.bio ?? existing?.bio ?? null,
+          verified_type: profile.verifiedType ?? existing?.verified_type ?? null,
+          profile_image_url: profile.profileImageUrl ?? existing?.profile_image_url ?? null,
           canonical_url: profile.canonicalUrl,
           is_protected: false,
           deletion_state: "active",
-          followers_count: profile.followersCount,
-          following_count: profile.followingCount,
-          post_count: profile.postCount,
-          listed_count: profile.listedCount,
-          account_created_at: profile.accountCreatedAt,
+          followers_count: mergedFollowers,
+          following_count: mergedFollowing,
+          post_count: mergedPosts,
+          listed_count: mergedListed,
+          account_created_at: profile.accountCreatedAt ?? existing?.account_created_at ?? null,
           last_observed_at: profile.observedAt,
           provenance: profile.provenance,
           updated_at: new Date().toISOString(),
@@ -187,15 +246,17 @@ export async function ingestNormalizedBatch(params: {
           upserted.followers_count === null ? null : Number(upserted.followers_count),
       });
 
-      await db.from("profile_metrics").insert({
-        profile_id: upserted.id,
-        observed_at: profile.observedAt,
-        followers_count: profile.followersCount,
-        following_count: profile.followingCount,
-        post_count: profile.postCount,
-        listed_count: profile.listedCount,
-        source_provider: profile.provenance.provider,
-      });
+      if (profile.followersCount !== null || profile.postCount !== null) {
+        await db.from("profile_metrics").insert({
+          profile_id: upserted.id,
+          observed_at: profile.observedAt,
+          followers_count: profile.followersCount,
+          following_count: profile.followingCount,
+          post_count: profile.postCount,
+          listed_count: profile.listedCount,
+          source_provider: profile.provenance.provider,
+        });
+      }
     }
   }
 
@@ -332,6 +393,11 @@ export async function ingestNormalizedBatch(params: {
   for (const target of affectedPostIds) {
     const ok = await recomputeScoreForPost(target);
     if (ok) scoresRecomputed += 1;
+  }
+
+  // 4. Refresh 7-day topic counts
+  if (params.defaultTopicId) {
+    await refreshTopicCounts([params.defaultTopicId]);
   }
 
   return {

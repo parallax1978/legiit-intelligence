@@ -162,7 +162,7 @@ export default async function HomePage() {
               Public Trending & Outlier Feed
             </h2>
             <p className="text-sm text-[#475467] dark:text-[#98A2B3]">
-              Ranked strictly from real official X API v2 snapshots. Sampled coverage only.
+              Ranked strictly from real xAI Grok x_search snapshots. Sampled coverage only.
             </p>
           </div>
           <Link

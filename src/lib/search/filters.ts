@@ -341,7 +341,7 @@ export async function executePostSearch(
       nextCursor: null,
       totalMatchedEstimate: 0,
       emptyReason: "platform_in_development",
-      emptyMessage: `${filters.platform.charAt(0).toUpperCase() + filters.platform.slice(1)} integration is currently In Development. Only official X API v2 indexing is live at launch.`,
+      emptyMessage: `${filters.platform.charAt(0).toUpperCase() + filters.platform.slice(1)} integration is currently In Development. Only X (powered by xAI Grok x_search) is live at launch.`,
       coverageCaveat,
       appliedFilters: filters,
       collectionEnabled: false,
@@ -405,7 +405,7 @@ export async function executePostSearch(
           coverage.active_posts === 0 ? "pending_collection" : "insufficient_coverage",
         emptyMessage:
           coverage.active_posts === 0
-            ? "No posts have been collected yet. Enable official X API v2 collection in Admin once credentials and rights are verified."
+            ? "No posts have been collected yet. Enable xAI Grok x_search collection in Admin once XAI_API_KEY and rights are verified."
             : "No indexed English posts have been classified under this topic yet.",
         coverageCaveat,
         appliedFilters: filters,
@@ -432,7 +432,7 @@ export async function executePostSearch(
         totalMatchedEstimate: 0,
         emptyReason:
           coverage.active_posts === 0 ? "pending_collection" : "insufficient_coverage",
-        emptyMessage: `Creator @${filters.author} is not in the public English index yet. Submit a creator request to queue official X indexing.`,
+        emptyMessage: `Creator @${filters.author} is not in the public English index yet. Grade them directly or submit a creator request to trigger xAI Grok x_search indexing.`,
         coverageCaveat,
         appliedFilters: filters,
         collectionEnabled: state.collectionEnabled,

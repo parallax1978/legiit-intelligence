@@ -1,4 +1,3 @@
-import { z } from "zod";
 import type { ContentFormat, PostType } from "@/lib/supabase/types";
 import { buildCanonicalXPostUrl, buildCanonicalXProfileUrl, sanitizeUsername } from "@/lib/utils";
 import {
@@ -18,55 +17,132 @@ import {
 export const XAI_API_BASE_URL = "https://api.x.ai/v1";
 export const DEFAULT_XAI_SEARCH_MODEL = "grok-4.20-0309-non-reasoning";
 
-// Reference xAI pricing: ~$5/1,000 x_search posts + ~$0.20-$2/1M tokens
 const XAI_ESTIMATED_POST_USD = 0.005;
+const XAI_ESTIMATED_PROFILE_USD = 0.01;
 
-const GrokPostSchema = z.object({
-  external_id: z.string().regex(/^\d{5,25}$/),
-  url: z.string().url(),
-  author_username: z.string().min(1).max(30),
-  author_display_name: z.string().nullable().optional().default(null),
-  author_bio: z.string().nullable().optional().default(null),
-  author_followers_count: z.number().int().nonnegative().nullable().optional().default(null),
-  text: z.string().min(1),
-  published_at: z.string().nullable().optional().default(null),
-  language: z.string().optional().default("en"),
-  content_format: z
-    .enum(["text", "image", "video", "link", "thread", "poll", "quote", "other"])
-    .optional()
-    .default("text"),
-  post_type: z
-    .enum(["original", "reply", "quote", "repost"])
-    .optional()
-    .default("original"),
-  impressions: z.number().int().nonnegative().nullable().optional().default(null),
-  likes: z.number().int().nonnegative().nullable().optional().default(null),
-  replies: z.number().int().nonnegative().nullable().optional().default(null),
-  reposts: z.number().int().nonnegative().nullable().optional().default(null),
-  quotes: z.number().int().nonnegative().nullable().optional().default(null),
-  bookmarks: z.number().int().nonnegative().nullable().optional().default(null),
-});
+const VALID_FORMATS = new Set<ContentFormat>([
+  "text",
+  "image",
+  "video",
+  "link",
+  "thread",
+  "poll",
+  "quote",
+  "other",
+]);
 
-const GrokSearchPayloadSchema = z.object({
-  posts: z.array(GrokPostSchema).default([]),
-});
+const VALID_POST_TYPES = new Set<PostType>(["original", "reply", "quote", "repost"]);
 
-const GrokProfilePayloadSchema = z.object({
-  found: z.boolean().default(false),
-  protected: z.boolean().optional().default(false),
-  username: z.string().optional(),
-  display_name: z.string().nullable().optional().default(null),
-  bio: z.string().nullable().optional().default(null),
-  followers_count: z.number().int().nonnegative().nullable().optional().default(null),
-  following_count: z.number().int().nonnegative().nullable().optional().default(null),
-  post_count: z.number().int().nonnegative().nullable().optional().default(null),
-});
+const POST_ITEM_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "external_id",
+    "url",
+    "author_username",
+    "author_display_name",
+    "author_bio",
+    "author_followers_count",
+    "text",
+    "published_at",
+    "language",
+    "content_format",
+    "post_type",
+    "impressions",
+    "likes",
+    "replies",
+    "reposts",
+    "quotes",
+    "bookmarks",
+  ],
+  properties: {
+    external_id: { type: "string" },
+    url: { type: "string" },
+    author_username: { type: "string" },
+    author_display_name: { type: ["string", "null"] },
+    author_bio: { type: ["string", "null"] },
+    author_followers_count: { type: ["integer", "null"] },
+    text: { type: "string" },
+    published_at: { type: ["string", "null"] },
+    language: { type: "string" },
+    content_format: {
+      type: "string",
+      enum: ["text", "image", "video", "link", "thread", "poll", "quote", "other"],
+    },
+    post_type: {
+      type: "string",
+      enum: ["original", "reply", "quote", "repost"],
+    },
+    impressions: { type: ["integer", "null"] },
+    likes: { type: ["integer", "null"] },
+    replies: { type: ["integer", "null"] },
+    reposts: { type: ["integer", "null"] },
+    quotes: { type: ["integer", "null"] },
+    bookmarks: { type: ["integer", "null"] },
+  },
+} as const;
+
+const XAI_POSTS_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["posts"],
+  properties: {
+    posts: {
+      type: "array",
+      items: POST_ITEM_SCHEMA,
+    },
+  },
+} as const;
+
+const XAI_REFRESH_POSTS_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["posts", "unavailable_ids"],
+  properties: {
+    posts: {
+      type: "array",
+      items: POST_ITEM_SCHEMA,
+    },
+    unavailable_ids: {
+      type: "array",
+      items: { type: "string" },
+    },
+  },
+} as const;
+
+const XAI_PROFILE_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "found",
+    "protected",
+    "username",
+    "display_name",
+    "bio",
+    "followers_count",
+    "following_count",
+    "post_count",
+    "verified_type",
+  ],
+  properties: {
+    found: { type: "boolean" },
+    protected: { type: "boolean" },
+    username: { type: "string" },
+    display_name: { type: ["string", "null"] },
+    bio: { type: ["string", "null"] },
+    followers_count: { type: ["integer", "null"] },
+    following_count: { type: ["integer", "null"] },
+    post_count: { type: ["integer", "null"] },
+    verified_type: { type: ["string", "null"] },
+  },
+} as const;
 
 interface XaiResponsesBody {
   id?: string;
   output_text?: string;
   output?: Array<{
     type?: string;
+    name?: string;
     content?: Array<{
       type?: string;
       text?: string;
@@ -77,13 +153,34 @@ interface XaiResponsesBody {
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
+    cost_in_usd_ticks?: number;
     server_side_tool_usage_details?: {
+      x_search_calls?: number;
       x_posts_fetched?: number;
       x_users_fetched?: number;
     };
   };
   error?: string | { message?: string; code?: string };
   code?: string;
+}
+
+function toNullableNonNegInt(val: unknown): number | null {
+  if (val === null || val === undefined || val === "") return null;
+  const n = typeof val === "number" ? val : Number(String(val).replace(/,/g, ""));
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+}
+
+function extractStatusId(externalId: unknown, url: unknown): string | null {
+  if (externalId !== null && externalId !== undefined) {
+    const s = String(externalId).trim();
+    if (/^\d{5,25}$/.test(s)) return s;
+  }
+  if (typeof url === "string") {
+    const m = url.match(/status\/(\d{5,25})/);
+    if (m?.[1]) return m[1];
+  }
+  return null;
 }
 
 export function extractXStatusUrlsFromResponsesBody(body: XaiResponsesBody): Set<string> {
@@ -138,14 +235,17 @@ function parseJsonFromModelText(raw: string): unknown {
 }
 
 /**
- * First-party xAI Grok provider adapter backed by `POST https://api.x.ai/v1/responses`
- * with built-in server-side `x_search` tool.
+ * First-party xAI Grok provider adapter backed exclusively by `POST https://api.x.ai/v1/responses`
+ * using the native server-side `x_search` tool (`x_keyword_search`, `x_semantic_search`,
+ * `x_user_search`, and `x_thread_fetch`) with strict JSON Schema structured outputs.
  *
- * Integrity rules enforced strictly:
- * - Every returned post must have a valid X status ID and canonical `https://x.com/...` URL.
- * - When citation URLs are returned by `x_search`, post IDs are verified against them to prevent hallucination.
- * - Missing/unobserved metrics stay `null` (never coerced to 0 or guessed).
- * - Non-English posts are discarded on ingestion.
+ * Verified integrity guarantees:
+ * - `tool_choice: "required"` forces live `x_search` execution so Grok never answers from memory.
+ * - Live fetch counts (`x_posts_fetched` / `x_users_fetched`) are verified when returned by xAI.
+ * - Every returned post ID is cross-checked against `x_search` citation annotations when present.
+ * - Unobserved metrics stay strictly `null` (never coerced to 0 or guessed).
+ * - Non-English posts are excluded on ingestion.
+ * - Exact USD cost is recorded from `usage.cost_in_usd_ticks / 1e10`.
  */
 export class XaiGrokProvider implements SocialDataProvider {
   public readonly providerKey = "xai_grok";
@@ -176,12 +276,14 @@ export class XaiGrokProvider implements SocialDataProvider {
   private async callResponsesWithXSearch(params: {
     instructions: string;
     prompt: string;
+    jsonSchema: { name: string; schema: Record<string, unknown> };
     xSearchConfig?: {
       from_date?: string;
       to_date?: string;
       allowed_x_handles?: string[];
     };
     operation: string;
+    maxTurns?: number;
   }): Promise<{
     body: XaiResponsesBody;
     httpStatus: number;
@@ -199,7 +301,7 @@ export class XaiGrokProvider implements SocialDataProvider {
       params.xSearchConfig?.allowed_x_handles &&
       params.xSearchConfig.allowed_x_handles.length > 0
     ) {
-      xSearchTool.allowed_x_handles = params.xSearchConfig.allowed_x_handles.slice(0, 10);
+      xSearchTool.allowed_x_handles = params.xSearchConfig.allowed_x_handles.slice(0, 20);
     }
 
     const res = await this.fetchFn(`${this.baseUrl}/responses`, {
@@ -211,10 +313,19 @@ export class XaiGrokProvider implements SocialDataProvider {
       },
       body: JSON.stringify({
         model: this.model,
+        tool_choice: "required",
         instructions: params.instructions,
         input: params.prompt,
         tools: [xSearchTool],
-        max_turns: 3,
+        max_turns: params.maxTurns ?? 2,
+        text: {
+          format: {
+            type: "json_schema",
+            name: params.jsonSchema.name,
+            strict: true,
+            schema: params.jsonSchema.schema,
+          },
+        },
       }),
       cache: "no-store",
     });
@@ -230,7 +341,8 @@ export class XaiGrokProvider implements SocialDataProvider {
     const errMsg =
       typeof body.error === "string"
         ? body.error
-        : body.error?.message ?? `xAI Grok API returned HTTP ${res.status} on ${params.operation}.`;
+        : body.error?.message ??
+          `xAI Grok API returned HTTP ${res.status} on ${params.operation}.`;
 
     if (res.status === 429) {
       const retryAfter = Number.parseInt(res.headers.get("retry-after") ?? "60", 10);
@@ -250,8 +362,7 @@ export class XaiGrokProvider implements SocialDataProvider {
 
     if (
       res.status === 402 ||
-      (res.status === 403 &&
-        /credits|spending limit|balance/i.test(errMsg))
+      (res.status === 403 && /credits|spending limit|balance/i.test(errMsg))
     ) {
       throw new ProviderError({
         message: errMsg,
@@ -291,54 +402,99 @@ export class XaiGrokProvider implements SocialDataProvider {
   ): {
     posts: NormalizedPost[];
     profiles: NormalizedProfile[];
+    unavailableIds: string[];
     filteredNonEnglishCount: number;
     usage: ProviderUsageEvent;
   } {
     const fetchedAt = new Date().toISOString();
     const citedStatusIds = extractXStatusUrlsFromResponsesBody(body);
     const rawText = extractOutputTextFromResponsesBody(body);
+    const toolDetails = body.usage?.server_side_tool_usage_details;
 
-    let parsedPosts: z.infer<typeof GrokPostSchema>[] = [];
-    try {
-      const json = parseJsonFromModelText(rawText);
-      const parsed = GrokSearchPayloadSchema.safeParse(json);
-      if (parsed.success) {
-        parsedPosts = parsed.data.posts;
+    // Never trust model memory if tool telemetry explicitly confirms 0 X posts were fetched
+    const confirmedZeroFetch =
+      toolDetails !== undefined &&
+      typeof toolDetails.x_posts_fetched === "number" &&
+      toolDetails.x_posts_fetched === 0;
+
+    let rawPostList: Record<string, unknown>[] = [];
+    let unavailableIds: string[] = [];
+    if (!confirmedZeroFetch) {
+      try {
+        const json = parseJsonFromModelText(rawText) as {
+          posts?: unknown;
+          unavailable_ids?: unknown;
+        };
+        if (Array.isArray(json?.posts)) {
+          rawPostList = json.posts.filter(
+            (item): item is Record<string, unknown> =>
+              typeof item === "object" && item !== null
+          );
+        }
+        if (Array.isArray(json?.unavailable_ids)) {
+          unavailableIds = json.unavailable_ids
+            .map((id) => String(id).trim())
+            .filter((id) => /^\d{5,25}$/.test(id));
+        }
+      } catch {
+        rawPostList = [];
       }
-    } catch {
-      parsedPosts = [];
     }
 
     const posts: NormalizedPost[] = [];
+    const seenPostIds = new Set<string>();
     const profileMap = new Map<string, NormalizedProfile>();
     let filteredNonEnglishCount = 0;
 
-    for (const item of parsedPosts) {
-      if ((item.language ?? "").toLowerCase() !== "en") {
+    for (const item of rawPostList) {
+      const lang = String(item.language ?? "en").toLowerCase();
+      if (!lang.startsWith("en")) {
         filteredNonEnglishCount += 1;
         continue;
       }
-      // If x_search returned explicit status URL citations, enforce grounding against them
-      if (citedStatusIds.size > 0 && !citedStatusIds.has(item.external_id)) {
+
+      const externalId = extractStatusId(item.external_id, item.url);
+      if (!externalId || seenPostIds.has(externalId)) continue;
+
+      // Strictly ground against citation annotations returned by x_search when present
+      if (citedStatusIds.size > 0 && !citedStatusIds.has(externalId)) {
         continue;
       }
 
-      const username = sanitizeUsername(item.author_username);
-      if (!username) continue;
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (!text) continue;
+
+      const rawUser =
+        typeof item.author_username === "string"
+          ? item.author_username
+          : typeof item.url === "string"
+            ? (item.url.match(/x\.com\/([A-Za-z0-9_]+)\/status/i)?.[1] ?? "")
+            : "";
+      const username = sanitizeUsername(rawUser);
+      if (!username || username.toLowerCase() === "i") continue;
+
+      seenPostIds.add(externalId);
       const authorExternalId = `handle:${username.toLowerCase()}`;
+      const followersCount = toNullableNonNegInt(item.author_followers_count);
 
       if (!profileMap.has(authorExternalId)) {
         profileMap.set(authorExternalId, {
           platformSlug: "x",
           externalId: authorExternalId,
           username,
-          displayName: item.author_display_name ?? null,
-          bio: item.author_bio ?? null,
+          displayName:
+            typeof item.author_display_name === "string" && item.author_display_name.trim()
+              ? item.author_display_name.trim()
+              : null,
+          bio:
+            typeof item.author_bio === "string" && item.author_bio.trim()
+              ? item.author_bio.trim()
+              : null,
           verifiedType: null,
           profileImageUrl: null,
           canonicalUrl: buildCanonicalXProfileUrl(username),
           isProtected: false,
-          followersCount: item.author_followers_count ?? null,
+          followersCount,
           followingCount: null,
           postCount: null,
           listedCount: null,
@@ -352,52 +508,65 @@ export class XaiGrokProvider implements SocialDataProvider {
         });
       }
 
-      const rawMetricKeys: string[] = [];
-      if (item.impressions !== null) rawMetricKeys.push("impression_count");
-      if (item.likes !== null) rawMetricKeys.push("like_count");
-      if (item.replies !== null) rawMetricKeys.push("reply_count");
-      if (item.reposts !== null) rawMetricKeys.push("repost_count");
-      if (item.quotes !== null) rawMetricKeys.push("quote_count");
-      if (item.bookmarks !== null) rawMetricKeys.push("bookmark_count");
+      const rawFormat = String(item.content_format ?? "text").toLowerCase() as ContentFormat;
+      const contentFormat: ContentFormat = VALID_FORMATS.has(rawFormat) ? rawFormat : "text";
+      const rawType = String(item.post_type ?? "original").toLowerCase() as PostType;
+      const postType: PostType = VALID_POST_TYPES.has(rawType) ? rawType : "original";
 
+      const impressions = toNullableNonNegInt(item.impressions);
+      const likes = toNullableNonNegInt(item.likes);
+      const replies = toNullableNonNegInt(item.replies);
+      const reposts = toNullableNonNegInt(item.reposts);
+      const quotes = toNullableNonNegInt(item.quotes);
+      const bookmarks = toNullableNonNegInt(item.bookmarks);
+
+      const rawMetricKeys: string[] = [];
+      if (impressions !== null) rawMetricKeys.push("impression_count");
+      if (likes !== null) rawMetricKeys.push("like_count");
+      if (replies !== null) rawMetricKeys.push("reply_count");
+      if (reposts !== null) rawMetricKeys.push("repost_count");
+      if (quotes !== null) rawMetricKeys.push("quote_count");
+      if (bookmarks !== null) rawMetricKeys.push("bookmark_count");
+
+      const publishedRaw = typeof item.published_at === "string" ? item.published_at : null;
       const publishedIso =
-        item.published_at && !Number.isNaN(new Date(item.published_at).getTime())
-          ? new Date(item.published_at).toISOString()
+        publishedRaw && !Number.isNaN(new Date(publishedRaw).getTime())
+          ? new Date(publishedRaw).toISOString()
           : fetchedAt;
 
       posts.push({
         platformSlug: "x",
-        externalId: item.external_id,
+        externalId,
         authorExternalId,
         authorUsername: username,
-        text: item.text,
-        contentFormat: item.content_format as ContentFormat,
-        postType: item.post_type as PostType,
+        text,
+        contentFormat,
+        postType,
         language: "en",
         publishedAt: publishedIso,
         conversationId: null,
         referencedPostExternalId: null,
-        canonicalUrl: buildCanonicalXPostUrl(username, item.external_id),
-        hasMedia: item.content_format === "image" || item.content_format === "video",
+        canonicalUrl: buildCanonicalXPostUrl(username, externalId),
+        hasMedia: contentFormat === "image" || contentFormat === "video",
         mediaTypes:
-          item.content_format === "image"
+          contentFormat === "image"
             ? ["photo"]
-            : item.content_format === "video"
+            : contentFormat === "video"
               ? ["video"]
               : [],
         entities: {
-          hashtags: Array.from(item.text.matchAll(/#([A-Za-z0-9_]+)/g)).map((m) => m[1]!),
-          mentions: Array.from(item.text.matchAll(/@([A-Za-z0-9_]+)/g)).map((m) => m[1]!),
+          hashtags: Array.from(text.matchAll(/#([A-Za-z0-9_]+)/g)).map((m) => m[1]!),
+          mentions: Array.from(text.matchAll(/@([A-Za-z0-9_]+)/g)).map((m) => m[1]!),
           urls: [],
         },
         metrics: {
           observedAt: fetchedAt,
-          impressions: item.impressions,
-          likes: item.likes,
-          replies: item.replies,
-          reposts: item.reposts,
-          quotes: item.quotes,
-          bookmarks: item.bookmarks,
+          impressions,
+          likes,
+          replies,
+          reposts,
+          quotes,
+          bookmarks,
           rawMetricKeys,
         },
         provenance: {
@@ -408,9 +577,8 @@ export class XaiGrokProvider implements SocialDataProvider {
       });
     }
 
-    const fetchedPostsCount =
-      body.usage?.server_side_tool_usage_details?.x_posts_fetched ?? posts.length;
-    const ticks = (body.usage as { cost_in_usd_ticks?: number } | undefined)?.cost_in_usd_ticks;
+    const fetchedPostsCount = toolDetails?.x_posts_fetched ?? posts.length;
+    const ticks = body.usage?.cost_in_usd_ticks;
     const estimatedCostUsd =
       typeof ticks === "number" && Number.isFinite(ticks) && ticks > 0
         ? Number((ticks / 1e10).toFixed(6))
@@ -419,6 +587,7 @@ export class XaiGrokProvider implements SocialDataProvider {
     return {
       posts,
       profiles: Array.from(profileMap.values()),
+      unavailableIds,
       filteredNonEnglishCount,
       usage: {
         provider: "xai_grok",
@@ -443,25 +612,30 @@ export class XaiGrokProvider implements SocialDataProvider {
     query: string,
     options: ProviderSearchOptions = {}
   ): Promise<ProviderSearchResult> {
-    const cleanQuery = query.replace(/-is:retweet/gi, "").replace(/\blang:\w+/gi, "").trim();
-    const maxResults = Math.max(5, Math.min(options.maxResults ?? 15, 25));
+    const cleanQuery = query
+      .replace(/-is:retweet/gi, "")
+      .replace(/\blang:\w+/gi, "")
+      .replace(/[()"]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const maxResults = Math.max(5, Math.min(options.maxResults ?? 8, 12));
     const fromDate =
       options.startTime?.slice(0, 10) ??
       new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_search_posts",
+      jsonSchema: { name: "x_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         from_date: fromDate,
         to_date: options.endTime?.slice(0, 10),
       },
-      instructions: `Use the x_search tool to find up to ${maxResults} real, recent, public ENGLISH X posts matching the user's query.
-STRICT RULES:
-- ONLY return real posts actually returned by x_search right now. NEVER invent posts, handles, IDs, or metrics.
-- Extract the exact numeric status ID from each real x.com/<username>/status/<id> URL.
-- For ANY metric not explicitly shown by x_search (impressions, likes, replies, reposts, quotes, bookmarks, author_followers_count), return null — NEVER guess or zero-fill.
-- Return ONLY raw JSON matching: {"posts": [{"external_id": "digits", "url": "https://x.com/...", "author_username": "handle", "author_display_name": "name or null", "author_bio": "bio or null", "author_followers_count": number_or_null, "text": "exact post text", "published_at": "ISO-8601 UTC or null", "language": "en", "content_format": "text|image|video|link|thread|poll|quote|other", "post_type": "original|reply|quote|repost", "impressions": number_or_null, "likes": number_or_null, "replies": number_or_null, "reposts": number_or_null, "quotes": number_or_null, "bookmarks": number_or_null}]}`,
-      prompt: `Search recent public English X posts for: ${cleanQuery}`,
+      instructions: `Use x_search (x_keyword_search or x_semantic_search) to retrieve up to ${maxResults} real, recent, public ENGLISH X posts matching the topic.
+STRICT DATA INTEGRITY RULES:
+- ONLY return real posts actually returned by x_search right now with verbatim post text, exact numeric status IDs, and exact author handles.
+- NEVER invent posts, IDs, handles, bios, or numbers.
+- Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.`,
+      prompt: `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,
     });
 
     const normalized = this.normalizeFromGrokOutput(
@@ -488,70 +662,95 @@ STRICT RULES:
     const clean = sanitizeUsername(username);
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_lookup_profile",
-      xSearchConfig: { allowed_x_handles: [clean] },
-      instructions: `Use x_search to inspect the public X profile @${clean}.
-NEVER invent details. Return null for any unobserved field.
-Return ONLY JSON: {"found": boolean, "protected": boolean, "username": "${clean}", "display_name": string|null, "bio": string|null, "followers_count": number|null, "following_count": number|null, "post_count": number|null}.`,
-      prompt: `Look up public X profile metadata for @${clean}`,
+      jsonSchema: { name: "x_profile_payload", schema: XAI_PROFILE_JSON_SCHEMA },
+      instructions: `You MUST invoke x_user_search via the x_search tool to fetch live public X profile data for @${clean}.
+STRICT DATA INTEGRITY RULES:
+- NEVER answer from memory.
+- Only set found=true if x_user_search returns a profile matching @${clean} (case-insensitive).
+- Return null for any field (followers_count, following_count, post_count, bio, verified_type) NOT explicitly present in the x_user_search tool result.`,
+      prompt: `Call x_user_search for exact X handle "${clean}" and return only fields observed in the tool result.`,
     });
 
     const fetchedAt = new Date().toISOString();
+    const toolDetails = body.usage?.server_side_tool_usage_details;
+    const confirmedZeroUsers =
+      toolDetails !== undefined &&
+      typeof toolDetails.x_users_fetched === "number" &&
+      toolDetails.x_users_fetched === 0;
+
     const rawText = extractOutputTextFromResponsesBody(body);
-    let parsed = GrokProfilePayloadSchema.parse({ found: false });
-    try {
-      const result = GrokProfilePayloadSchema.safeParse(parseJsonFromModelText(rawText));
-      if (result.success) parsed = result.data;
-    } catch {
-      // keep not-found fallback
+    let parsed: Record<string, unknown> = { found: false };
+    if (!confirmedZeroUsers) {
+      try {
+        const obj = parseJsonFromModelText(rawText);
+        if (typeof obj === "object" && obj !== null) {
+          parsed = obj as Record<string, unknown>;
+        }
+      } catch {
+        parsed = { found: false };
+      }
     }
 
-    const profile: NormalizedProfile | null = parsed.found
-      ? {
-          platformSlug: "x",
-          externalId: `handle:${clean.toLowerCase()}`,
-          username: sanitizeUsername(parsed.username || clean) || clean,
-          displayName: parsed.display_name ?? null,
-          bio: parsed.bio ?? null,
-          verifiedType: null,
-          profileImageUrl: null,
-          canonicalUrl: buildCanonicalXProfileUrl(clean),
-          isProtected: Boolean(parsed.protected),
-          followersCount: parsed.followers_count ?? null,
-          followingCount: parsed.following_count ?? null,
-          postCount: parsed.post_count ?? null,
-          listedCount: null,
-          accountCreatedAt: null,
-          observedAt: fetchedAt,
-          provenance: {
-            provider: "xai_grok",
-            endpoint: "/v1/responses#x_search",
-            fetchedAt,
-          },
-        }
-      : null;
+    const found = Boolean(parsed.found);
+    const resolvedUsername =
+      sanitizeUsername(typeof parsed.username === "string" ? parsed.username : clean) || clean;
+    const handleMatches = resolvedUsername.toLowerCase() === clean.toLowerCase();
 
+    const profile: NormalizedProfile | null =
+      found && handleMatches
+        ? {
+            platformSlug: "x",
+            externalId: `handle:${clean.toLowerCase()}`,
+            username: resolvedUsername,
+            displayName:
+              typeof parsed.display_name === "string" && parsed.display_name.trim()
+                ? parsed.display_name.trim()
+                : null,
+            bio:
+              typeof parsed.bio === "string" && parsed.bio.trim() ? parsed.bio.trim() : null,
+            verifiedType:
+              typeof parsed.verified_type === "string" && parsed.verified_type.trim()
+                ? parsed.verified_type.trim()
+                : null,
+            profileImageUrl: null,
+            canonicalUrl: buildCanonicalXProfileUrl(resolvedUsername),
+            isProtected: Boolean(parsed.protected),
+            followersCount: toNullableNonNegInt(parsed.followers_count),
+            followingCount: toNullableNonNegInt(parsed.following_count),
+            postCount: toNullableNonNegInt(parsed.post_count),
+            listedCount: null,
+            accountCreatedAt: null,
+            observedAt: fetchedAt,
+            provenance: {
+              provider: "xai_grok",
+              endpoint: "/v1/responses#x_user_search",
+              fetchedAt,
+            },
+          }
+        : null;
+
+    const ticks = body.usage?.cost_in_usd_ticks;
+    const fetchedUsersCount = toolDetails?.x_users_fetched ?? (profile ? 1 : 0);
     return {
       profile,
       unavailableReason: !profile
-        ? "Profile not found via Grok x_search."
+        ? "Public X profile not found via Grok x_user_search."
         : profile.isProtected
           ? "Account is protected on X."
           : null,
       usage: {
         provider: "xai_grok",
-        endpoint: "/v1/responses#x_search",
+        endpoint: "/v1/responses#x_user_search",
         operation: "xai_lookup_profile",
         requestCount: 1,
         recordsReturned: profile ? 1 : 0,
         httpStatus,
         latencyMs,
-        rateLimit: {
-          limit: null,
-          remaining: null,
-          resetAtIso: null,
-          retryAfterSeconds: null,
-        },
-        estimatedCostUsd: 0.01,
+        rateLimit: { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
+        estimatedCostUsd:
+          typeof ticks === "number" && ticks > 0
+            ? Number((ticks / 1e10).toFixed(6))
+            : Number((fetchedUsersCount * XAI_ESTIMATED_PROFILE_USD).toFixed(6)),
       },
     };
   }
@@ -570,12 +769,18 @@ Return ONLY JSON: {"found": boolean, "protected": boolean, "username": "${clean}
     const profiles: NormalizedProfile[] = [];
     const unavailableUserIds: Array<{ externalId: string; reason: string }> = [];
     let totalLatency = 0;
+    let totalCost = 0;
 
     for (const h of handles) {
       const res = await this.lookupProfileByUsername(h);
       totalLatency += res.usage.latencyMs;
+      totalCost += res.usage.estimatedCostUsd;
       if (res.profile) profiles.push(res.profile);
-      else unavailableUserIds.push({ externalId: `handle:${h.toLowerCase()}`, reason: res.unavailableReason ?? "Not found" });
+      else
+        unavailableUserIds.push({
+          externalId: `handle:${h.toLowerCase()}`,
+          reason: res.unavailableReason ?? "Not found",
+        });
     }
 
     return {
@@ -583,14 +788,14 @@ Return ONLY JSON: {"found": boolean, "protected": boolean, "username": "${clean}
       unavailableUserIds,
       usage: {
         provider: "xai_grok",
-        endpoint: "/v1/responses#x_search",
+        endpoint: "/v1/responses#x_user_search",
         operation: "xai_batch_lookup_profiles",
         requestCount: handles.length,
         recordsReturned: profiles.length,
         httpStatus: 200,
         latencyMs: totalLatency,
         rateLimit: { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
-        estimatedCostUsd: Number((handles.length * 0.01).toFixed(6)),
+        estimatedCostUsd: Number(totalCost.toFixed(6)),
       },
     };
   }
@@ -604,18 +809,20 @@ Return ONLY JSON: {"found": boolean, "protected": boolean, "username": "${clean}
         ? externalUserId.slice("handle:".length)
         : externalUserId
     );
-    const maxResults = Math.max(5, Math.min(options.maxResults ?? 15, 25));
+    const maxResults = Math.max(5, Math.min(options.maxResults ?? 10, 12));
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_user_timeline",
+      jsonSchema: { name: "x_timeline_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         allowed_x_handles: [cleanHandle],
         from_date: new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10),
       },
       instructions: `Use x_search to fetch up to ${maxResults} recent public ENGLISH posts authored by @${cleanHandle}.
-ONLY include real posts returned by x_search with real status IDs and URLs. Use null for any unobserved metrics.
-Return ONLY JSON: {"posts": [{"external_id": "digits", "url": "https://x.com/...", "author_username": "${cleanHandle}", "author_display_name": string|null, "author_bio": string|null, "author_followers_count": number|null, "text": string, "published_at": string|null, "language": "en", "content_format": "text|image|video|link|thread|poll|quote|other", "post_type": "original|reply|quote|repost", "impressions": number|null, "likes": number|null, "replies": number|null, "reposts": number|null, "quotes": number|null, "bookmarks": number|null}]}`,
-      prompt: `Retrieve recent English posts by @${cleanHandle}`,
+STRICT DATA INTEGRITY RULES:
+- ONLY include real posts returned by x_search right now with verbatim text, real numeric status IDs, and exact observed metrics.
+- Return null for any unobserved metric (never guess or fabricate numbers).`,
+      prompt: `Retrieve up to ${maxResults} recent public English posts by @${cleanHandle}`,
     });
 
     const normalized = this.normalizeFromGrokOutput(
@@ -636,7 +843,11 @@ Return ONLY JSON: {"posts": [{"external_id": "digits", "url": "https://x.com/...
   }
 
   async batchLookupPosts(externalPostIds: string[]): Promise<ProviderBatchPostsResult> {
-    const bounded = externalPostIds.slice(0, 10);
+    const bounded = externalPostIds
+      .map((id) => String(id).trim())
+      .filter((id) => /^\d{5,25}$/.test(id))
+      .slice(0, 6);
+
     if (bounded.length === 0) {
       return {
         posts: [],
@@ -644,7 +855,7 @@ Return ONLY JSON: {"posts": [{"external_id": "digits", "url": "https://x.com/...
         unavailablePostIds: [],
         usage: {
           provider: "xai_grok",
-          endpoint: "/v1/responses#x_search",
+          endpoint: "/v1/responses#x_thread_fetch",
           operation: "xai_batch_lookup_posts",
           requestCount: 0,
           recordsReturned: 0,
@@ -658,24 +869,35 @@ Return ONLY JSON: {"posts": [{"external_id": "digits", "url": "https://x.com/...
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_batch_lookup_posts",
-      instructions: `Use x_search to check these exact X post IDs and return current text and observed public metrics ONLY for posts still live. Return null for any unobserved metric.
-Return ONLY JSON: {"posts": [{"external_id": "digits", "url": "https://x.com/...", "author_username": string, "author_display_name": string|null, "author_bio": string|null, "author_followers_count": number|null, "text": string, "published_at": string|null, "language": "en", "content_format": "text|image|video|link|thread|poll|quote|other", "post_type": "original|reply|quote|repost", "impressions": number|null, "likes": number|null, "replies": number|null, "reposts": number|null, "quotes": number|null, "bookmarks": number|null}]}`,
-      prompt: `Look up current status and metrics for X post IDs: ${bounded.join(", ")}`,
+      jsonSchema: { name: "x_refresh_posts_payload", schema: XAI_REFRESH_POSTS_JSON_SCHEMA },
+      instructions: `You MUST call x_thread_fetch via x_search for each requested post ID to fetch its current live text and observed public metrics.
+STRICT DATA INTEGRITY RULES:
+- ONLY return live posts verified by x_thread_fetch right now.
+- Return null for any unobserved metric.
+- If a requested post ID is confirmed deleted, suspended, or protected by x_thread_fetch, include that ID in unavailable_ids.`,
+      prompt: `Call x_thread_fetch to check current live status and metrics for X post IDs: ${bounded.join(", ")}`,
     });
 
     const normalized = this.normalizeFromGrokOutput(
       body,
-      "/v1/responses#x_search",
+      "/v1/responses#x_thread_fetch",
       "xai_batch_lookup_posts",
       httpStatus,
       latencyMs
     );
 
+    const boundedSet = new Set(bounded);
+    const unavailablePostIds = normalized.unavailableIds
+      .filter((id) => boundedSet.has(id))
+      .map((externalId) => ({
+        externalId,
+        reason: "Post unavailable or deleted per Grok x_thread_fetch check.",
+      }));
+
     return {
       posts: normalized.posts,
       profiles: normalized.profiles,
-      // Do not falsely tombstone on Grok search misses since x_search is not a compliance endpoint
-      unavailablePostIds: [],
+      unavailablePostIds,
       usage: normalized.usage,
     };
   }

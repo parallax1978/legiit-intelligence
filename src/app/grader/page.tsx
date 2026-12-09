@@ -2,11 +2,12 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Award, ExternalLink, Loader2, Search, UserPlus } from "lucide-react";
+import { Award, ExternalLink, Loader2, Search, Sparkles, UserPlus } from "lucide-react";
 import { formatNullableMetric, formatNullablePercent } from "@/lib/utils";
 
 interface GraderResponse {
   found: boolean;
+  liveIndexedNow?: boolean;
   username?: string;
   message?: string;
   profile?: {
@@ -14,6 +15,7 @@ interface GraderResponse {
     displayName: string | null;
     bio: string | null;
     followersCount: number | null;
+    verifiedType?: string | null;
     canonicalUrl: string;
   };
   grade?: {
@@ -28,6 +30,15 @@ interface GraderResponse {
     followerEfficiency: number | null;
     notes: string[];
   };
+  aiAssessment?: {
+    label: string;
+    disclaimer: string;
+    model: string;
+    positioningSummary: string;
+    dominantHookStyle: string;
+    contentStrengths: string[];
+    growthRecommendations: string[];
+  } | null;
   shareableCardUrl?: string;
   creatorReportUrl?: string;
 }
@@ -75,14 +86,15 @@ export default function GraderPage() {
     <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8 py-10 space-y-8">
       <div className="text-center space-y-3">
         <div className="inline-flex items-center gap-1.5 rounded-full bg-[#8A12DC]/10 px-3 py-1 text-xs font-medium text-[#8A12DC] dark:text-[#F472C4]">
-          <Award className="h-3.5 w-3.5" /> Free Public Tool
+          <Award className="h-3.5 w-3.5" /> Free Public Tool &middot; Powered by xAI Grok x_search
         </div>
         <h1 className="text-3xl sm:text-4xl font-bold text-[#101828] dark:text-white">
           Free X Username Grader
         </h1>
         <p className="text-sm sm:text-base text-[#475467] dark:text-[#98A2B3] max-w-2xl mx-auto">
-          Inspect deterministic engagement efficiency, outlier hit rate, and format diversity
-          from real indexed official X API v2 data. We never fabricate scores for unindexed accounts.
+          Inspect deterministic engagement efficiency, outlier hit rate, and format diversity from
+          live public X data retrieved via xAI Grok <code>x_search</code>, paired with a clearly
+          labeled Grok AI content assessment. Unobserved metrics stay strictly Unavailable.
         </p>
       </div>
 
@@ -94,7 +106,7 @@ export default function GraderPage() {
             type="text"
             value={handle}
             onChange={(e) => setHandle(e.target.value)}
-            placeholder="Enter X handle (e.g. @username)"
+            placeholder="Enter any public X handle (e.g. @levelsio)"
             className="w-full rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] pl-10 pr-4 py-3 text-sm"
           />
         </div>
@@ -105,7 +117,7 @@ export default function GraderPage() {
           className="inline-flex items-center justify-center gap-2 rounded-xl brand-gradient px-6 py-3 text-sm font-semibold text-white hover:opacity-95 disabled:opacity-60 cursor-pointer"
         >
           {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-          Grade Username
+          {loading ? "Analyzing via Grok..." : "Grade Username"}
         </button>
       </form>
 
@@ -118,7 +130,7 @@ export default function GraderPage() {
       {result && !result.found && (
         <div className="surface-card rounded-2xl p-6 space-y-4 text-center">
           <h2 className="text-lg font-semibold text-[#101828] dark:text-white">
-            @{result.username} is not indexed yet
+            @{result.username} could not be graded right now
           </h2>
           <p className="text-sm text-[#475467] dark:text-[#98A2B3] max-w-xl mx-auto">
             {result.message}
@@ -140,79 +152,136 @@ export default function GraderPage() {
       )}
 
       {result && result.found && result.profile && result.grade && (
-        <div className="surface-card rounded-2xl p-6 space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="text-2xl font-bold text-[#101828] dark:text-white">
-                {result.profile.displayName || `@${result.profile.username}`}
-              </h2>
-              <p className="text-sm text-[#667085] dark:text-[#98A2B3]">
-                @{result.profile.username} &middot;{" "}
-                {formatNullableMetric(result.profile.followersCount)} followers
-              </p>
-            </div>
-            <div className="rounded-2xl brand-gradient px-6 py-4 text-white text-center">
-              <div className="text-xs uppercase opacity-90">Grade</div>
-              <div className="text-4xl font-bold tabular-nums">
-                {result.grade.overallGrade ?? "Pending"}
+        <div className="space-y-6">
+          <div className="surface-card rounded-2xl p-6 space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-2xl font-bold text-[#101828] dark:text-white">
+                    {result.profile.displayName || `@${result.profile.username}`}
+                  </h2>
+                  <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    {result.liveIndexedNow ? "Verified Live via Grok x_search" : "Verified Indexed Metrics"}
+                  </span>
+                </div>
+                <p className="text-sm text-[#667085] dark:text-[#98A2B3]">
+                  @{result.profile.username} &middot;{" "}
+                  {formatNullableMetric(result.profile.followersCount)} followers
+                </p>
+                {result.profile.bio && (
+                  <p className="mt-2 text-xs text-[#475467] dark:text-[#98A2B3] max-w-2xl">
+                    {result.profile.bio}
+                  </p>
+                )}
               </div>
-              {result.grade.numericScore !== null && (
-                <div className="text-xs opacity-90">{result.grade.numericScore}/100</div>
+              <div className="rounded-2xl brand-gradient px-6 py-4 text-white text-center shrink-0">
+                <div className="text-xs uppercase opacity-90">Deterministic Grade</div>
+                <div className="text-4xl font-bold tabular-nums">
+                  {result.grade.overallGrade ?? "Pending"}
+                </div>
+                {result.grade.numericScore !== null && (
+                  <div className="text-xs opacity-90">{result.grade.numericScore}/100</div>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+              <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
+                <div className="text-xs text-[#667085]">Verified Posts</div>
+                <div className="mt-1 text-lg font-bold">{result.grade.samplePostCount}</div>
+              </div>
+              <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
+                <div className="text-xs text-[#667085]">Median Engagement</div>
+                <div className="mt-1 text-lg font-bold">
+                  {formatNullableMetric(result.grade.medianEngagement)}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
+                <div className="text-xs text-[#667085]">Avg Engagement Rate</div>
+                <div className="mt-1 text-lg font-bold">
+                  {formatNullablePercent(result.grade.avgEngagementRate)}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
+                <div className="text-xs text-[#667085]">Outlier Hit Rate</div>
+                <div className="mt-1 text-lg font-bold">
+                  {formatNullablePercent(result.grade.outlierHitRate)}
+                </div>
+              </div>
+            </div>
+
+            <ul className="space-y-1 text-xs text-[#475467] dark:text-[#98A2B3] list-disc pl-5">
+              {result.grade.notes.map((n, i) => (
+                <li key={i}>{n}</li>
+              ))}
+            </ul>
+
+            <div className="flex flex-wrap gap-3 pt-2">
+              {result.creatorReportUrl && (
+                <Link
+                  href={result.creatorReportUrl}
+                  className="rounded-lg brand-gradient px-4 py-2 text-xs font-semibold text-white"
+                >
+                  Open Full Creator Report
+                </Link>
+              )}
+              {result.shareableCardUrl && (
+                <a
+                  href={result.shareableCardUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-4 py-2 text-xs font-medium"
+                >
+                  Open Shareable Card <ExternalLink className="h-3.5 w-3.5" />
+                </a>
               )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-            <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
-              <div className="text-xs text-[#667085]">Indexed Posts</div>
-              <div className="mt-1 text-lg font-bold">{result.grade.samplePostCount}</div>
-            </div>
-            <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
-              <div className="text-xs text-[#667085]">Median Engagement</div>
-              <div className="mt-1 text-lg font-bold">
-                {formatNullableMetric(result.grade.medianEngagement)}
+          {result.aiAssessment && (
+            <div className="surface-card rounded-2xl p-6 space-y-4 border-l-4 border-[#8A12DC]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-2 text-sm font-semibold text-[#8A12DC] dark:text-[#F472C4]">
+                  <Sparkles className="h-4 w-4" />
+                  {result.aiAssessment.label}
+                </div>
+                <span className="text-[11px] font-mono text-[#667085]">
+                  Model: {result.aiAssessment.model}
+                </span>
+              </div>
+              <p className="text-xs text-[#667085] dark:text-[#98A2B3]">
+                {result.aiAssessment.disclaimer}
+              </p>
+              <p className="text-sm text-[#101828] dark:text-white leading-relaxed">
+                {result.aiAssessment.positioningSummary}
+              </p>
+              <div className="text-xs text-[#475467] dark:text-[#D0D5DD]">
+                <strong>Dominant Hook Style:</strong> {result.aiAssessment.dominantHookStyle}
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div>
+                  <div className="font-semibold text-[#101828] dark:text-white mb-1.5">
+                    Observed Strengths
+                  </div>
+                  <ul className="list-disc pl-4 space-y-1 text-[#475467] dark:text-[#98A2B3]">
+                    {result.aiAssessment.contentStrengths.map((s, idx) => (
+                      <li key={idx}>{s}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div>
+                  <div className="font-semibold text-[#101828] dark:text-white mb-1.5">
+                    Actionable Growth Levers
+                  </div>
+                  <ul className="list-disc pl-4 space-y-1 text-[#475467] dark:text-[#98A2B3]">
+                    {result.aiAssessment.growthRecommendations.map((r, idx) => (
+                      <li key={idx}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
               </div>
             </div>
-            <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
-              <div className="text-xs text-[#667085]">Avg Engagement Rate</div>
-              <div className="mt-1 text-lg font-bold">
-                {formatNullablePercent(result.grade.avgEngagementRate)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-[#F8F9FC] dark:bg-[#0B111E] p-3.5">
-              <div className="text-xs text-[#667085]">Outlier Hit Rate</div>
-              <div className="mt-1 text-lg font-bold">
-                {formatNullablePercent(result.grade.outlierHitRate)}
-              </div>
-            </div>
-          </div>
-
-          <ul className="space-y-1 text-xs text-[#475467] dark:text-[#98A2B3] list-disc pl-5">
-            {result.grade.notes.map((n, i) => (
-              <li key={i}>{n}</li>
-            ))}
-          </ul>
-
-          <div className="flex flex-wrap gap-3 pt-2">
-            {result.creatorReportUrl && (
-              <Link
-                href={result.creatorReportUrl}
-                className="rounded-lg brand-gradient px-4 py-2 text-xs font-semibold text-white"
-              >
-                Open Full Creator Report
-              </Link>
-            )}
-            {result.shareableCardUrl && (
-              <a
-                href={result.shareableCardUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-4 py-2 text-xs font-medium"
-              >
-                Open Shareable Card <ExternalLink className="h-3.5 w-3.5" />
-              </a>
-            )}
-          </div>
+          )}
         </div>
       )}
     </div>

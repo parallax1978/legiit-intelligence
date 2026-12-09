@@ -70,7 +70,7 @@ export async function GET(
   <text x="830" y="370" font-family="Inter, Arial, sans-serif" font-size="18" fill="#98A2B3">AVG ENGAGEMENT RATE</text>
   <text x="830" y="442" font-family="Inter, Arial, sans-serif" font-size="44" font-weight="700" fill="#FFFFFF">${escXml(engRate)}</text>
 
-  <text x="72" y="566" font-family="Inter, Arial, sans-serif" font-size="18" fill="#98A2B3">Verified Official X API v2 Metrics · Sampled Coverage Only · Free Public Launch</text>
+  <text x="72" y="566" font-family="Inter, Arial, sans-serif" font-size="18" fill="#98A2B3">Verified Public X Metrics via xAI Grok x_search · Sampled Coverage Only · Free Public Launch</text>
 </svg>`;
 
   return new NextResponse(svg, {

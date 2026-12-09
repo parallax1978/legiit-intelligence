@@ -4,7 +4,6 @@ import {
   PlatformInDevelopmentError,
   type SocialDataProvider,
 } from "@/lib/providers/types";
-import { XOfficialProvider } from "@/lib/providers/x-official/client";
 import { XaiGrokProvider } from "@/lib/providers/xai-grok/client";
 
 export const PLATFORM_CATALOG: Array<{
@@ -18,7 +17,7 @@ export const PLATFORM_CATALOG: Array<{
     name: "X",
     status: "active",
     summary:
-      "First-party X discovery powered by xAI Grok API (x_search) with replaceable Official X API v2 adapter.",
+      "Live public English X discovery, creator intelligence, and trend analysis powered by the xAI Grok API (api.x.ai + native x_search).",
   },
   {
     slug: "facebook",
@@ -53,9 +52,8 @@ export function isPlatformActive(slug: PlatformSlug): boolean {
 export function getSocialDataProvider(
   platformSlug: PlatformSlug = "x",
   options?: {
-    providerOverride?: "xai_grok" | "x_official";
-    bearerToken?: string;
     xaiApiKey?: string;
+    model?: string;
     fetchFn?: typeof fetch;
   }
 ): SocialDataProvider {
@@ -64,18 +62,9 @@ export function getSocialDataProvider(
   }
 
   const env = getServerEnv();
-  const activeProvider = options?.providerOverride ?? env.SOCIAL_DATA_PROVIDER;
-
-  if (activeProvider === "xai_grok") {
-    return new XaiGrokProvider({
-      apiKey: options?.xaiApiKey ?? getResolvedXaiApiKey(),
-      model: env.XAI_MODEL,
-      fetchFn: options?.fetchFn,
-    });
-  }
-
-  return new XOfficialProvider({
-    bearerToken: options?.bearerToken ?? env.X_BEARER_TOKEN,
+  return new XaiGrokProvider({
+    apiKey: options?.xaiApiKey ?? getResolvedXaiApiKey(),
+    model: options?.model ?? env.XAI_MODEL,
     fetchFn: options?.fetchFn,
   });
 }

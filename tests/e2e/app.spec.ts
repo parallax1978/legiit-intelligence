@@ -71,7 +71,7 @@ test.describe("Legiit Intelligence — Desktop & Mobile Launch Verification", ()
     const healthJson = await health.json();
     const serialized = JSON.stringify(healthJson);
     expect(serialized).not.toContain("SUPABASE_SERVICE_ROLE_KEY");
-    expect(serialized).not.toContain("X_BEARER_TOKEN");
-    expect(["xai_grok", "x_official"]).toContain(healthJson.provider);
+    expect(serialized).not.toContain("XAI_API_KEY");
+    expect(healthJson.provider).toBe("xai_grok");
   });
 });

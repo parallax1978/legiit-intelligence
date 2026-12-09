@@ -1,11 +1,10 @@
 import { XaiGrokProvider } from "../src/lib/providers/xai-grok/client";
-import { XOfficialProvider } from "../src/lib/providers/x-official/client";
 
 /**
- * Bounded live smoke test supporting xAI Grok (x_search) or Official X API v2.
+ * Bounded live smoke test for xAI Grok Responses API (`POST https://api.x.ai/v1/responses`)
+ * with native `x_search` (`x_keyword_search`, `x_semantic_search`, `x_user_search`, `x_thread_fetch`).
  */
 async function main() {
-  const providerName = process.env.SOCIAL_DATA_PROVIDER ?? "xai_grok";
   const enabled = (process.env.COLLECTION_ENABLED ?? "false").toLowerCase() === "true";
 
   if (!enabled) {
@@ -16,17 +15,15 @@ async function main() {
   const xaiKey =
     process.env.XAI_API_KEY ||
     (process.env.X_BEARER_TOKEN?.startsWith("xai-") ? process.env.X_BEARER_TOKEN : "");
-  const provider =
-    providerName === "xai_grok"
-      ? new XaiGrokProvider({ apiKey: xaiKey, model: process.env.XAI_MODEL })
-      : new XOfficialProvider({ bearerToken: process.env.X_BEARER_TOKEN ?? "" });
+  const provider = new XaiGrokProvider({
+    apiKey: xaiKey,
+    model: process.env.XAI_MODEL,
+  });
 
-  const testQuery =
-    providerName === "xai_grok"
-      ? "SEO content marketing case study"
-      : '("content marketing" OR "SEO") -is:retweet lang:en';
+  const page1 = await provider.searchPosts("SEO content marketing case study", {
+    maxResults: 6,
+  });
 
-  const page1 = await provider.searchPosts(testQuery, { maxResults: 10 });
   console.log(
     JSON.stringify(
       {

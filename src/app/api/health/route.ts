@@ -21,6 +21,7 @@ export async function GET() {
       status,
       timestamp: new Date().toISOString(),
       provider: capabilities.provider,
+      model: capabilities.xaiModel,
       databaseReachable: collectionState.supabaseReachable,
       collection: {
         active: collectionState.collectionEnabled,
@@ -30,11 +31,8 @@ export async function GET() {
       },
       integrations: {
         supabaseConfigured: capabilities.supabaseConfigured,
-        dataProviderConfigured: capabilities.dataProviderConfigured,
         xaiGrokConfigured: capabilities.xaiConfigured,
-        xApiBearerConfigured: capabilities.xBearerConfigured,
-        xOAuthConfigured: capabilities.xOAuthConfigured,
-        openAIConfigured: capabilities.openAIConfigured,
+        dataProviderConfigured: capabilities.dataProviderConfigured,
         aiConfigured: capabilities.aiConfigured,
         emailConfigured: capabilities.emailConfigured,
         cronConfigured: capabilities.cronSecretConfigured,

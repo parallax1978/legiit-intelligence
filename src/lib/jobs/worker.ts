@@ -8,8 +8,9 @@ import {
   assertCollectionAllowed,
   ingestNormalizedBatch,
   recordProviderUsage,
+  refreshTopicCounts,
 } from "@/lib/ingestion/pipeline";
-import { classifyPostTopicsWithOpenAI } from "@/lib/ai/client";
+import { classifyPostTopicsWithGrok } from "@/lib/ai/client";
 import { sendOpsAnomalyEmail, sendSavedSearchDigestEmail } from "@/lib/email/mailer";
 import { executePostSearch } from "@/lib/search/filters";
 
@@ -120,13 +121,13 @@ export async function runBoundedWorkerBatch(maxJobs = 5): Promise<WorkerBatchRes
         // Trigger safety pause and notify admin
         await db.from("audit_events").insert({
           actor_type: "system",
-          action: "x_credits_exhausted_halt",
+          action: "xai_credits_exhausted_halt",
           target_type: "job",
           target_id: job.id,
           metadata: { error: message },
         });
         await sendOpsAnomalyEmail({
-          subject: "Legiit Intelligence: X API Credit Balance Exhausted (HTTP 402)",
+          subject: "Legiit Intelligence: xAI Grok API Credit Balance Exhausted",
           summary: message,
         });
         haltedReason = message;
@@ -270,11 +271,38 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       await assertCollectionAllowed();
       const provider = getSocialDataProvider("x");
       const externalUserId = String(job.payload.external_user_id ?? "");
-      const maxResults = Number(job.payload.max_results ?? 25);
+      const maxResults = Number(job.payload.max_results ?? 12);
+
+      const cleanHandle = externalUserId.startsWith("handle:")
+        ? externalUserId.slice("handle:".length)
+        : externalUserId;
+
+      // Enrich live follower count via x_user_search if not yet observed on this profile
+      const { data: existingProf } = await db
+        .from("profiles")
+        .select("followers_count")
+        .eq("external_id", externalUserId)
+        .maybeSingle();
+
+      const enrichedProfiles = [];
+      if (existingProf?.followers_count === null || existingProf?.followers_count === undefined) {
+        const lookup = await provider.lookupProfileByUsername(cleanHandle);
+        await recordProviderUsage(lookup.usage, {
+          uniqueRecordsIngested: lookup.profile ? 1 : 0,
+          jobId: job.id,
+        });
+        if (lookup.profile && !lookup.profile.isProtected) {
+          enrichedProfiles.push(lookup.profile);
+        }
+      }
 
       const timeline = await provider.getUserTimeline(externalUserId, { maxResults });
+      if (timeline.profile && enrichedProfiles.length === 0) {
+        enrichedProfiles.push(timeline.profile);
+      }
+
       const ingested = await ingestNormalizedBatch({
-        profiles: timeline.profile ? [timeline.profile] : [],
+        profiles: enrichedProfiles,
         posts: timeline.posts,
       });
 
@@ -309,7 +337,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         jobId: job.id,
       });
 
-      // Automatically propagate tombstones for any posts reported deleted/protected by X
+      // Automatically propagate tombstones for any posts reported deleted/protected
       let tombstoned = 0;
       for (const unavail of batch.unavailablePostIds) {
         const { data: ok } = await db.rpc("propagate_post_tombstone", {
@@ -360,7 +388,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       }
 
       const timeline = await provider.getUserTimeline(lookup.profile.externalId, {
-        maxResults: 25,
+        maxResults: 12,
       });
       const ingested = await ingestNormalizedBatch({
         profiles: [lookup.profile],
@@ -410,7 +438,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
       if (!posts || posts.length === 0) return { classified: 0 };
 
-      const classified = await classifyPostTopicsWithOpenAI({
+      const classified = await classifyPostTopicsWithGrok({
         posts: posts.map((p) => ({
           id: String(p.id),
           text: String(p.text),
@@ -420,6 +448,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       });
 
       let links = 0;
+      const touchedTopics: string[] = [];
       for (const [postId, entry] of classified.entries()) {
         for (const t of entry.topics) {
           const topicId = slugToId.get(t.slug);
@@ -429,14 +458,20 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
               post_id: postId,
               topic_id: topicId,
               confidence: t.confidence,
-              classifier_source: "openai",
+              classifier_source: "grok",
               model_name: entry.model,
               prompt_version: entry.promptVersion,
             },
             { onConflict: "post_id,topic_id" }
           );
-          if (!error) links += 1;
+          if (!error) {
+            links += 1;
+            touchedTopics.push(topicId);
+          }
         }
+      }
+      if (touchedTopics.length > 0) {
+        await refreshTopicCounts(touchedTopics);
       }
       return { classifiedPosts: classified.size, topicLinks: links };
     }

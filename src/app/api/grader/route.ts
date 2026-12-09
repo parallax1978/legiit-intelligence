@@ -3,8 +3,14 @@ import { getCurrentUserProfile } from "@/lib/auth/session";
 import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limiter";
 import { getCreatorDetailByUsername } from "@/lib/search/details";
 import { sanitizeUsername } from "@/lib/utils";
+import { getRuntimeCapabilities } from "@/lib/env";
+import { getSystemCollectionState } from "@/lib/search/filters";
+import { getSocialDataProvider } from "@/lib/providers/registry";
+import { ingestNormalizedBatch, recordProviderUsage } from "@/lib/ingestion/pipeline";
+import { generateCreatorAiAssessment } from "@/lib/ai/client";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -30,27 +36,83 @@ export async function GET(request: Request) {
     );
   }
 
-  const detail = await getCreatorDetailByUsername(username);
+  let detail = await getCreatorDetailByUsername(username);
+  let liveIndexedNow = false;
+
+  // On-demand live Grok x_search lookup when handle isn't indexed yet (or has 0 posts)
+  if (!detail || detail.topPosts.length === 0) {
+    const caps = getRuntimeCapabilities();
+    const state = await getSystemCollectionState();
+    if (
+      caps.xaiConfigured &&
+      caps.collectionEnvEnabled &&
+      state.collectionEnabled &&
+      !state.emergencyStop &&
+      state.rightsVerified
+    ) {
+      try {
+        const provider = getSocialDataProvider("x");
+        const lookup = await provider.lookupProfileByUsername(username);
+        await recordProviderUsage(lookup.usage, {
+          uniqueRecordsIngested: lookup.profile ? 1 : 0,
+        });
+
+        if (lookup.profile && !lookup.profile.isProtected) {
+          const timeline = await provider.getUserTimeline(lookup.profile.externalId, {
+            maxResults: 10,
+          });
+          const ingested = await ingestNormalizedBatch({
+            profiles: [lookup.profile],
+            posts: timeline.posts,
+          });
+          await recordProviderUsage(timeline.usage, {
+            uniqueRecordsIngested: ingested.uniqueNewPosts,
+          });
+          detail = await getCreatorDetailByUsername(lookup.profile.username);
+          liveIndexedNow = Boolean(detail);
+        }
+      } catch {
+        // Fall through honestly to unindexed response; never fabricate grades
+      }
+    }
+  }
+
   if (!detail) {
     return NextResponse.json({
       found: false,
       username,
-      message: `@${username} is not in Legiit Intelligence's indexed English X dataset yet. We never fabricate grades—submit a creator request to queue official X API v2 indexing.`,
+      message: `@${username} was not found as a public indexed English X creator via Grok x_search. We never fabricate grades—you can queue a creator indexing request below.`,
       canRequestIndexing: true,
     });
   }
 
+  // Generate clearly labeled qualitative Grok AI Content Assessment separate from verified metrics
+  const aiAssessment = await generateCreatorAiAssessment({
+    username: detail.profile.username,
+    bio: detail.profile.bio,
+    posts: detail.topPosts.slice(0, 8).map((p) => ({
+      text: p.text,
+      impressions: p.latest_impressions,
+      engagement: p.latest_engagement,
+      contentFormat: p.content_format,
+    })),
+  });
+
   return NextResponse.json({
     found: true,
+    liveIndexedNow,
+    dataSource: "xai_grok_x_search",
     profile: {
       username: detail.profile.username,
       displayName: detail.profile.display_name,
       bio: detail.profile.bio,
       profileImageUrl: detail.profile.profile_image_url,
       followersCount: detail.profile.followers_count,
+      verifiedType: detail.profile.verified_type,
       canonicalUrl: detail.profile.canonical_url,
     },
     grade: detail.grade,
+    aiAssessment,
     growth: detail.growth,
     formatBreakdown: detail.formatBreakdown,
     shareableCardUrl: `/api/cards/creator/${encodeURIComponent(detail.profile.username)}`,

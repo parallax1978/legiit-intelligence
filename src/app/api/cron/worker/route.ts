@@ -9,6 +9,6 @@ export async function GET(request: Request) {
   if (!verifyCronAuthorization(request)) {
     return NextResponse.json({ error: "Unauthorized cron invocation." }, { status: 401 });
   }
-  const result = await runBoundedWorkerBatch(3);
+  const result = await runBoundedWorkerBatch(2);
   return NextResponse.json({ ok: true, result });
 }

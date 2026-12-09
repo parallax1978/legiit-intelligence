@@ -73,7 +73,7 @@ export async function GET(request: Request) {
       nextCursor: result.nextCursor,
       emptyReason: result.emptyReason,
       coverageCaveat: result.coverageCaveat,
-      attribution: "Source data via Official X API v2. Always link to canonical_url on x.com.",
+      attribution: "Public X data retrieved via xAI Grok x_search. Always link to canonical_url on x.com.",
       quota: { remaining: quota.remaining, limit: quota.limit },
     });
   } catch (err) {

@@ -5,14 +5,8 @@ const serverEnvSchema = z.object({
   NEXT_PUBLIC_SUPABASE_URL: z.string().url().optional().or(z.literal("")),
   NEXT_PUBLIC_SUPABASE_ANON_KEY: z.string().optional().default(""),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(""),
-  X_BEARER_TOKEN: z.string().optional().default(""),
   XAI_API_KEY: z.string().optional().default(""),
   XAI_MODEL: z.string().default("grok-4.20-0309-non-reasoning"),
-  SOCIAL_DATA_PROVIDER: z.enum(["xai_grok", "x_official"]).default("xai_grok"),
-  OPENAI_API_KEY: z.string().optional().default(""),
-  OPENAI_MODEL: z.string().default("gpt-4.1-mini"),
-  X_CLIENT_ID: z.string().optional().default(""),
-  X_CLIENT_SECRET: z.string().optional().default(""),
   TOKEN_ENCRYPTION_KEY: z.string().optional().default(""),
   CRON_SECRET: z.string().optional().default(""),
   EMAIL_API_KEY: z.string().optional().default(""),
@@ -38,14 +32,8 @@ export function getServerEnv(): ServerEnv {
       NEXT_PUBLIC_SUPABASE_URL: "",
       NEXT_PUBLIC_SUPABASE_ANON_KEY: "",
       SUPABASE_SERVICE_ROLE_KEY: "",
-      X_BEARER_TOKEN: "",
       XAI_API_KEY: "",
       XAI_MODEL: "grok-4.20-0309-non-reasoning",
-      SOCIAL_DATA_PROVIDER: "xai_grok",
-      OPENAI_API_KEY: "",
-      OPENAI_MODEL: "gpt-4.1-mini",
-      X_CLIENT_ID: "",
-      X_CLIENT_SECRET: "",
       TOKEN_ENCRYPTION_KEY: "",
       CRON_SECRET: "",
       EMAIL_API_KEY: "",
@@ -68,8 +56,10 @@ export function getResolvedXaiApiKey(): string {
   if (env.XAI_API_KEY && env.XAI_API_KEY.trim().length > 0) {
     return env.XAI_API_KEY.trim();
   }
-  if (env.X_BEARER_TOKEN && env.X_BEARER_TOKEN.trim().startsWith("xai-")) {
-    return env.X_BEARER_TOKEN.trim();
+  // Compatibility fallback if local shell mounted key under legacy name with xai- prefix
+  const fallback = process.env.X_BEARER_TOKEN?.trim() ?? "";
+  if (fallback.startsWith("xai-")) {
+    return fallback;
   }
   return "";
 }
@@ -88,29 +78,21 @@ export function getAppUrl(): string {
 export interface RuntimeCapabilities {
   supabaseConfigured: boolean;
   supabaseServiceConfigured: boolean;
-  xBearerConfigured: boolean;
   xaiConfigured: boolean;
   dataProviderConfigured: boolean;
-  xOAuthConfigured: boolean;
-  openAIConfigured: boolean;
   aiConfigured: boolean;
   emailConfigured: boolean;
   tokenEncryptionConfigured: boolean;
   cronSecretConfigured: boolean;
   collectionEnvEnabled: boolean;
-  provider: "xai_grok" | "x_official";
+  provider: "xai_grok";
+  xaiModel: string;
 }
 
 export function getRuntimeCapabilities(): RuntimeCapabilities {
   const env = getServerEnv();
   const xaiKey = getResolvedXaiApiKey();
-  const xBearerValid = Boolean(
-    env.X_BEARER_TOKEN &&
-      env.X_BEARER_TOKEN.length >= 20 &&
-      !env.X_BEARER_TOKEN.startsWith("xai-")
-  );
   const xaiValid = Boolean(xaiKey && xaiKey.length >= 15);
-  const openAIValid = Boolean(env.OPENAI_API_KEY && env.OPENAI_API_KEY.length >= 10);
 
   return {
     supabaseConfigured: Boolean(
@@ -119,20 +101,15 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
     supabaseServiceConfigured: Boolean(
       env.NEXT_PUBLIC_SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY
     ),
-    xBearerConfigured: xBearerValid,
     xaiConfigured: xaiValid,
-    dataProviderConfigured:
-      env.SOCIAL_DATA_PROVIDER === "xai_grok" ? xaiValid : xBearerValid,
-    xOAuthConfigured: Boolean(
-      env.X_CLIENT_ID && env.X_CLIENT_SECRET && env.TOKEN_ENCRYPTION_KEY.length >= 32
-    ),
-    openAIConfigured: openAIValid,
-    aiConfigured: openAIValid || xaiValid,
+    dataProviderConfigured: xaiValid,
+    aiConfigured: xaiValid,
     emailConfigured: Boolean(env.EMAIL_API_KEY && env.EMAIL_FROM),
     tokenEncryptionConfigured: Boolean(env.TOKEN_ENCRYPTION_KEY.length >= 32),
     cronSecretConfigured: Boolean(env.CRON_SECRET && env.CRON_SECRET.length >= 16),
     collectionEnvEnabled: env.COLLECTION_ENABLED,
-    provider: env.SOCIAL_DATA_PROVIDER,
+    provider: "xai_grok",
+    xaiModel: env.XAI_MODEL || "grok-4.20-0309-non-reasoning",
   };
 }
 

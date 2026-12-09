@@ -150,8 +150,8 @@ export async function POST(request: Request) {
       status: created.status,
       collectionActive: state.collectionEnabled,
       message: state.collectionEnabled
-        ? `@${cleanUsername} has been queued for official X API v2 indexing.`
-        : `@${cleanUsername} has been queued and will be indexed as soon as official X collection is enabled.`,
+        ? `@${cleanUsername} has been queued for xAI Grok x_search indexing.`
+        : `@${cleanUsername} has been queued and will be indexed as soon as xAI Grok collection is enabled.`,
     },
     { status: 201 }
   );

@@ -14,18 +14,18 @@ describe("Discovery, Quotas, Cron Auth & Read-Only MCP Integration Checks", () =
     resetEnvCacheForTests();
   });
 
-  it("generates diverse valid English discovery queries under 512 chars", () => {
+  it("generates diverse valid English Grok x_search discovery queries preserving short acronyms", () => {
     const queries = buildTopicDiscoveryQueries({
-      slug: "seo",
-      name: "SEO & Organic Search",
+      slug: "ai-tools",
+      name: "AI Tools & Workflows",
     });
     expect(queries.length).toBe(2);
+    expect(queries[0]?.queryText).toBe("AI Tools Workflows");
+    expect(queries[1]?.isExploration).toBe(true);
     for (const q of queries) {
-      expect(q.queryText).toContain("lang:en");
-      expect(q.queryText).toContain("-is:retweet");
-      expect(q.queryText.length).toBeLessThanOrEqual(512);
+      expect(q.queryText.length).toBeGreaterThanOrEqual(2);
+      expect(q.queryText.length).toBeLessThanOrEqual(200);
     }
-    expect(queries.some((q) => q.isExploration)).toBe(true);
   });
 
   it("enforces daily quotas strictly and blocks once limit is reached", async () => {

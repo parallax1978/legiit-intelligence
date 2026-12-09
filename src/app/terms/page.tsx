@@ -18,9 +18,10 @@ export default function TermsPage() {
             1. Service Scope & Free Public Launch
           </h2>
           <p>
-            Legiit Intelligence provides English-language social research tools powered by the
-            official X API v2. Access is free with configurable daily research quotas and API
-            rate limits to protect service stability.
+            Legiit Intelligence provides English-language social research tools powered by the xAI
+            Grok API (<code>api.x.ai</code>) with its native <code>x_search</code> tool. Access is
+            free with configurable daily research quotas and API rate limits to protect service
+            stability.
           </p>
         </section>
 

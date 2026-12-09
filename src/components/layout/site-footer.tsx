@@ -10,7 +10,7 @@ export function SiteFooter() {
             <LegiitLogo size="sm" />
             <p className="text-sm text-[#475467] dark:text-[#98A2B3] leading-relaxed">
               English-first X social research and outlier discovery powered exclusively by
-              the official X API v2. Free public launch with transparent deterministic scoring.
+              the xAI Grok API (x_search). Free public launch with transparent deterministic scoring.
             </p>
           </div>
 

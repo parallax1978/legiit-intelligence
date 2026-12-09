@@ -18,7 +18,7 @@ import { formatNullableMetric } from "@/lib/utils";
 
 interface AccountDashboardProps {
   user: UserProfileRecord;
-  xOAuthConfigured: boolean;
+  xaiConfigured: boolean;
   connectedAccounts: Array<{
     id: string;
     username: string;
@@ -33,6 +33,9 @@ interface AccountDashboardProps {
     post_text_excerpt: string | null;
     impressions: number | null;
     likes: number | null;
+    replies: number | null;
+    reposts: number | null;
+    bookmarks: number | null;
     url_link_clicks: number | null;
     user_profile_clicks: number | null;
     metric_scope: string;
@@ -51,7 +54,7 @@ interface AccountDashboardProps {
 
 export function AccountDashboard({
   user,
-  xOAuthConfigured,
+  xaiConfigured,
   connectedAccounts,
   privateMetrics,
   initialTokens,
@@ -60,6 +63,7 @@ export function AccountDashboard({
   const [tokens, setTokens] = useState(initialTokens);
   const [tokenName, setTokenName] = useState("");
   const [createdTokenPlaintext, setCreatedTokenPlaintext] = useState<string | null>(null);
+  const [handleInput, setHandleInput] = useState("");
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [deleteEmail, setDeleteEmail] = useState("");
@@ -99,24 +103,29 @@ export function AccountDashboard({
     }
   };
 
-  const handleSyncOwnAnalytics = async () => {
+  const handleLinkOrSyncHandle = async (params: { username?: string; accountId?: string }) => {
     setSyncing(true);
     setSyncMessage(null);
     try {
-      const res = await fetch("/api/account/private-analytics", { method: "POST" });
+      const res = await fetch("/api/account/private-analytics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(params),
+      });
       const data = await res.json();
       setSyncMessage(data.note ?? data.error ?? "Sync complete.");
-      if (res.ok) router.refresh();
+      if (res.ok) {
+        setHandleInput("");
+        router.refresh();
+      }
     } finally {
       setSyncing(false);
     }
   };
 
-  const handleDisconnectX = async (accountId: string) => {
-    const res = await fetch("/api/oauth/x/disconnect", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ accountId }),
+  const handleRemoveTrackedHandle = async (accountId: string) => {
+    const res = await fetch(`/api/account/private-analytics?id=${encodeURIComponent(accountId)}`, {
+      method: "DELETE",
     });
     if (res.ok) router.refresh();
   };
@@ -182,34 +191,44 @@ export function AccountDashboard({
         </div>
       </div>
 
-      {/* Connected X Account (Official OAuth 2.0 PKCE) */}
+      {/* Tracked Own X Handle (Powered by xAI Grok x_search) */}
       <section className="surface-card rounded-2xl p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-bold text-[#101828] dark:text-white">
-              Connected X Account & Private Own-Account Analytics
-            </h2>
-            <p className="text-xs text-[#475467] dark:text-[#98A2B3]">
-              Official X OAuth 2.0 PKCE with least-privilege read scopes (
-              <code>tweet.read users.read offline.access</code>). Encrypted at rest (AES-256-GCM)
-              and strictly isolated from the public index.
-            </p>
-          </div>
-
-          {xOAuthConfigured ? (
-            <a
-              href="/api/oauth/x/start"
-              className="inline-flex items-center gap-1.5 rounded-xl brand-gradient px-4 py-2 text-xs font-semibold text-white"
-            >
-              <Link2 className="h-3.5 w-3.5" />
-              Connect X Account
-            </a>
-          ) : (
-            <span className="rounded-lg bg-amber-100 dark:bg-amber-950/50 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300">
-              X OAuth Pending Configuration — Public Search Fully Usable
-            </span>
-          )}
+        <div>
+          <h2 className="text-lg font-bold text-[#101828] dark:text-white">
+            Tracked Own X Handle &amp; Creator Benchmark
+          </h2>
+          <p className="text-xs text-[#475467] dark:text-[#98A2B3] mt-1">
+            Link your public X handle to sync verified public post telemetry (impressions, likes,
+            replies, reposts, bookmarks) via xAI Grok <code>x_search</code> into your private
+            RLS-isolated workspace. Private-only X click metrics remain strictly Unavailable.
+          </p>
         </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!handleInput.trim()) return;
+            void handleLinkOrSyncHandle({ username: handleInput.trim() });
+          }}
+          className="flex flex-col sm:flex-row gap-2"
+        >
+          <input
+            type="text"
+            value={handleInput}
+            onChange={(e) => setHandleInput(e.target.value)}
+            placeholder="Enter your public X @handle"
+            disabled={!xaiConfigured || syncing}
+            className="flex-1 rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] px-3.5 py-2 text-sm"
+          />
+          <button
+            type="submit"
+            disabled={!xaiConfigured || syncing}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl brand-gradient px-4 py-2 text-xs font-semibold text-white disabled:opacity-60 cursor-pointer"
+          >
+            {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+            Track &amp; Sync Handle
+          </button>
+        </form>
 
         {connectedAccounts.length > 0 && (
           <div className="space-y-3">
@@ -223,14 +242,17 @@ export function AccountDashboard({
                     @{acc.username} ({acc.status})
                   </div>
                   <div className="text-xs text-[#667085]">
-                    Scopes: {acc.granted_scopes.join(", ") || "none"}
+                    Source: xAI Grok <code>x_search</code> (public verified metrics)
+                    {acc.last_synced_at
+                      ? ` · Last synced ${new Date(acc.last_synced_at).toISOString().slice(0, 16)}Z`
+                      : ""}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     disabled={syncing}
-                    onClick={handleSyncOwnAnalytics}
+                    onClick={() => void handleLinkOrSyncHandle({ accountId: acc.id })}
                     className="inline-flex items-center gap-1 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-3 py-1.5 text-xs font-medium cursor-pointer"
                   >
                     {syncing ? (
@@ -238,15 +260,15 @@ export function AccountDashboard({
                     ) : (
                       <RefreshCw className="h-3.5 w-3.5" />
                     )}
-                    Sync Authorized Metrics
+                    Refresh via Grok
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handleDisconnectX(acc.id)}
+                    onClick={() => void handleRemoveTrackedHandle(acc.id)}
                     className="inline-flex items-center gap-1 rounded-lg border border-red-300 dark:border-red-900 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 cursor-pointer"
                   >
                     <Unlink className="h-3.5 w-3.5" />
-                    Disconnect & Purge
+                    Remove &amp; Purge
                   </button>
                 </div>
               </div>
@@ -262,11 +284,11 @@ export function AccountDashboard({
               <thead className="border-b border-[#E4E7EC] dark:border-[#2B3648] text-[#667085]">
                 <tr>
                   <th className="py-2 pr-3">Post</th>
-                  <th className="py-2 pr-3">Authorized Scope</th>
                   <th className="py-2 pr-3">Impressions</th>
                   <th className="py-2 pr-3">Likes</th>
-                  <th className="py-2 pr-3">URL Clicks</th>
-                  <th className="py-2">Profile Clicks</th>
+                  <th className="py-2 pr-3">Replies</th>
+                  <th className="py-2 pr-3">Reposts</th>
+                  <th className="py-2">Bookmarks</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E4E7EC] dark:divide-[#2B3648]">
@@ -275,11 +297,11 @@ export function AccountDashboard({
                     <td className="py-2 pr-3 max-w-xs truncate">
                       {m.post_text_excerpt || m.external_post_id}
                     </td>
-                    <td className="py-2 pr-3">{m.metric_scope}</td>
                     <td className="py-2 pr-3">{formatNullableMetric(m.impressions)}</td>
                     <td className="py-2 pr-3">{formatNullableMetric(m.likes)}</td>
-                    <td className="py-2 pr-3">{formatNullableMetric(m.url_link_clicks)}</td>
-                    <td className="py-2">{formatNullableMetric(m.user_profile_clicks)}</td>
+                    <td className="py-2 pr-3">{formatNullableMetric(m.replies)}</td>
+                    <td className="py-2 pr-3">{formatNullableMetric(m.reposts)}</td>
+                    <td className="py-2">{formatNullableMetric(m.bookmarks)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -293,7 +315,7 @@ export function AccountDashboard({
         <div className="flex items-center gap-2">
           <KeyRound className="h-5 w-5 text-[#8A12DC] dark:text-[#F472C4]" />
           <h2 className="text-lg font-bold text-[#101828] dark:text-white">
-            Scoped API & MCP Tokens
+            Scoped API &amp; MCP Tokens
           </h2>
         </div>
 
@@ -358,8 +380,8 @@ export function AccountDashboard({
           Permanent Account Deletion
         </div>
         <p className="text-xs text-[#475467] dark:text-[#D0D5DD]">
-          Permanently revokes any connected X OAuth tokens and deletes your private metrics,
-          saved searches, bookmarks, watchlists, API tokens, and user account.
+          Permanently deletes your tracked handles, stored metric snapshots, saved searches,
+          bookmarks, watchlists, API tokens, and user account.
         </p>
         <form onSubmit={handleDeleteAccount} className="flex flex-col sm:flex-row gap-2">
           <input

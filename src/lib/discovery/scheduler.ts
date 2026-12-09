@@ -3,29 +3,29 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 
 /**
- * Generates diverse English X API v2 query variants for seeded topics.
- * Guarantees each query has a standalone keyword + `lang:en -is:retweet` and fits within 512 chars.
+ * Generates diverse English discovery query variants for seeded topics
+ * executed via xAI Grok's native `x_search` tool.
  */
 export function buildTopicDiscoveryQueries(topic: {
   slug: string;
   name: string;
 }): Array<{ queryText: string; isExploration: boolean }> {
+  const stopWords = new Set(["and", "for", "the", "of", "in", "to", "with"]);
   const coreTerm = topic.name
     .replace(/&/g, " ")
     .replace(/[^A-Za-z0-9\s-]/g, " ")
     .split(/\s+/)
-    .filter((w) => w.length > 2)
+    .filter((w) => w.length >= 2 && !stopWords.has(w.toLowerCase()))
     .slice(0, 3)
     .join(" ");
 
-  const phrase = coreTerm.includes(" ") ? `"${coreTerm}"` : coreTerm;
   return [
     {
-      queryText: `(${phrase}) -is:retweet lang:en`,
+      queryText: coreTerm,
       isExploration: false,
     },
     {
-      queryText: `(${phrase}) (framework OR playbook OR breakdown OR lessons) -is:retweet lang:en`,
+      queryText: `${coreTerm} framework playbook case study lessons`,
       isExploration: true,
     },
   ];

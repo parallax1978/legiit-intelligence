@@ -4,6 +4,7 @@ import { AuthError, requireAdminUser } from "@/lib/auth/session";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getSocialDataProvider } from "@/lib/providers/registry";
 import { runBoundedWorkerBatch } from "@/lib/jobs/worker";
+import { scheduleAutonomousDiscoveryCycle } from "@/lib/discovery/scheduler";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 
 const AdminActionSchema = z.discriminatedUnion("action", [
@@ -51,7 +52,7 @@ const AdminActionSchema = z.discriminatedUnion("action", [
     reason: z.string().min(3).max(240),
   }),
   z.object({
-    action: z.literal("reconcile_x_usage"),
+    action: z.literal("trigger_discovery"),
   }),
   z.object({
     action: z.literal("run_smoke_test"),
@@ -267,42 +268,40 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true, result: rpcRes });
       }
 
-      case "reconcile_x_usage": {
-        const provider = getSocialDataProvider("x");
-        const report = provider.getActualUsage ? await provider.getActualUsage() : null;
+      case "trigger_discovery": {
+        const scheduled = await scheduleAutonomousDiscoveryCycle();
         await db.from("audit_events").insert({
           actor_user_id: admin.id,
           actor_type: "admin",
-          action: "x_usage_reconciled",
-          target_type: "provider_usage",
-          metadata: { report },
+          action: "discovery_cycle_triggered",
+          target_type: "jobs",
+          metadata: scheduled,
         });
-        return NextResponse.json({ ok: true, report });
+        return NextResponse.json({ ok: true, scheduled });
       }
 
       case "run_smoke_test": {
         await assertCollectionAllowed();
         const provider = getSocialDataProvider("x");
-        const result = await provider.searchPosts(
-          '("content marketing" OR "SEO") -is:retweet lang:en',
-          { maxResults: 10 }
-        );
+        const result = await provider.searchPosts("SEO content marketing case study", {
+          maxResults: 6,
+        });
         return NextResponse.json({
           ok: true,
           smokeTest: {
+            provider: provider.providerKey,
             usableEnglishPosts: result.posts.length,
+            profilesDiscovered: result.profiles.length,
             filteredNonEnglish: result.filteredNonEnglishCount,
-            paginationNextTokenPresent: Boolean(result.nextToken),
             latencyMs: result.usage.latencyMs,
             estimatedCostUsd: result.usage.estimatedCostUsd,
-            rateLimit: result.usage.rateLimit,
             missingImpressions: result.posts.filter((p) => p.metrics.impressions === null).length,
           },
         });
       }
 
       case "trigger_worker": {
-        const batch = await runBoundedWorkerBatch(5);
+        const batch = await runBoundedWorkerBatch(3);
         return NextResponse.json({ ok: true, batch });
       }
     }

@@ -6,7 +6,7 @@ import { PLATFORM_CATALOG } from "@/lib/providers/registry";
 export const metadata: Metadata = {
   title: "Platform Coverage & Roadmap",
   description:
-    "X is live via Official X API v2. Facebook, Instagram, TikTok, and YouTube are explicitly In Development.",
+    "X is live via xAI Grok API (x_search). Facebook, Instagram, TikTok, and YouTube are explicitly In Development.",
   alternates: { canonical: "/platforms" },
 };
 
@@ -15,12 +15,13 @@ export default function PlatformsPage() {
     <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-10 space-y-8">
       <div className="space-y-2">
         <h1 className="text-3xl font-bold text-[#101828] dark:text-white">
-          Platform Coverage & Roadmap
+          Platform Coverage &amp; Roadmap
         </h1>
         <p className="text-sm text-[#475467] dark:text-[#98A2B3] max-w-2xl">
-          Legiit Intelligence launches exclusively on the official X API v2 with a replaceable
-          provider adapter architecture. Future social platforms are visibly marked{" "}
-          <strong>In Development</strong> and never return simulated or fabricated results.
+          Legiit Intelligence launches on X powered by the xAI Grok API (<code>api.x.ai</code> +
+          native <code>x_search</code>) behind a modular multi-platform adapter architecture. Future
+          social platforms are visibly marked <strong>In Development</strong> and never return
+          simulated or fabricated results.
         </p>
       </div>
 

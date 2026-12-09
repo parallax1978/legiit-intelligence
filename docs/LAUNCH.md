@@ -1,17 +1,20 @@
-# Implementation and launch gates
-1. Inspect provider docs and rights, record endpoints and limits; implement a bounded live smoke test after owner supplies credentials and enables collection. Measure unique usable records, missing metrics, pagination, costs and latency. If rights or credentials are missing, stop production collection and report exact blocker.
-2. Scaffold repository, CI, env validation, migrations, RLS and auth. Implement provider adapter, durable jobs, usage ledger, ingestion and deletion. Run unit and integration tests.
-3. Implement search, scoring, creator/topic pages, public feed, admin controls, AI research, saved items and growth features. Implement future platform states without fake functionality. Implement OAuth and MCP with actual authorization; report any external approval blocker.
-4. Deploy preview to Vercel and dedicated staging Supabase; run browser tests at mobile and desktop widths. Test rate limits, tenant isolation, secret leakage, malicious post text/prompt injection, SQL injection, XSS, duplicate ingestion, retry, cursor pagination, emergency stop and deletion propagation.
-5. Production deployment only with owner-authorized services. Apply migrations, configure domain/auth callbacks/cron/email, verify health and actual live ingestion, test sign-up and search using real data. Keep collection disabled until rights verified and owner enables collection. Publish only when launch-critical gates pass.
+# Implementation and Launch Gates — xAI Grok Architecture
 
-Acceptance: fresh real X posts visible with correct source URLs; keyword and filter results match database; unknown authors discovered automatically; repeated ingestion does not duplicate posts; scheduled jobs run without browser; metrics and scores reproduce from snapshots; missing values labeled; admin inaccessible to normal users; no private data exposed; future platforms marked In Development; no billing code; no production fixtures; mobile and desktop pass; CI green. Connected-account features must either work with approved OAuth or be explicitly unavailable, never simulated. Deliver production URL, commit, migration list, test evidence, actual spend, known limitations and operations runbook. Do not claim deployment or testing not performed.
+1. Inspect current xAI documentation (`https://docs.x.ai/developers/tools/x-search`) and empirically verify what `api.x.ai/v1/responses` (`x_search`) and `api.x.ai/v1/chat/completions` retrieve. Record verified fields, unavailable fields (`NULL`), latency, and actual costs in `docs/XAI_GROK_CAPABILITIES.md`. Implement a bounded live smoke test (`pnpm smoke:x`).
+2. Scaffold repository, CI, env validation (`XAI_API_KEY`), migrations (`0001`–`0006`), RLS on all 30 tables, and Supabase Auth. Implement `XaiGrokProvider`, durable Postgres jobs, usage ledger (`cost_in_usd_ticks`), idempotent ingestion, and deletion tombstones. Run unit and integration tests.
+3. Implement search, deterministic scoring, creator/topic/post pages, public trending feed, live on-demand Grok Profile Grader with clearly separated `AI Assessment (Grok)`, tracked own-handle benchmarking, saved items, referrals, read-only REST/MCP APIs, and admin controls. Mark deferred platforms (`Facebook`, `Instagram`, `TikTok`, `YouTube`) visibly `In Development` without fabricated results.
+4. Deploy to Vercel + Supabase; run Playwright browser tests at desktop (`1280x800`) and mobile (`390x844`) widths. Verify RLS tenant isolation, secret hygiene, prompt-injection neutralization, SQLi/XSS protection, duplicate ingestion prevention, cron authorization, and deletion propagation.
+5. Verify live production health, live Grok `x_search` ingestion, live search, live Grok AI Research Assistant, live Grader, and CI green. If the owner's xAI account exhausts credits, halt cleanly and prompt the owner to replenish credits at `https://console.x.ai`.
 
-# Owner setup
-Provide GitHub repo access, Vercel project access, Supabase project access, official X API bearer token, OpenAI key, X developer app OAuth client ID and secret (as applicable), domain and transactional email configuration. Use secure environment settings, never paste secrets into committed files. Owner manages API spending directly; use preview URL until domain chosen.
+## Acceptance Criteria
+- Fresh real English X posts retrieved via xAI Grok `x_search` visible with valid canonical `https://x.com/.../status/...` URLs.
+- Keyword, topic, creator, and metric filter results match database records accurately.
+- Unknown authors discovered automatically; repeated ingestion does not duplicate posts.
+- Scheduled cron endpoints (`/api/cron/discover`, `/api/cron/worker`, `/api/cron/compliance`, `/api/cron/alerts`) run headlessly without browser sessions.
+- Deterministic metrics and scores reproduce from snapshots; unobserved values stay `NULL` / `Unavailable`; qualitative Grok AI assessments are visibly distinguished from verified metrics.
+- Admin console & APIs inaccessible to normal/anonymous users; zero private data or secrets exposed.
+- Future platforms visibly `In Development`; zero billing/Stripe code; zero runtime fixtures; zero `api.x.com` / `X_BEARER_TOKEN` / OpenAI mandatory dependencies.
+- Desktop + mobile E2E green; GitHub CI green.
 
-# References to verify
-https://antigravity.google/docs/rules/ ; https://antigravity.google/docs/marketplace/ ; https://supabase.com/docs ; https://vercel.com/docs ; https://docs.x.com/ ; https://viraloutliers.com/docs ; https://viralxoutliers.com/ . Competitor references are functional inspiration, not permission to copy branding or code.
-
-
-Build all specified X and platform-independent features in one complete build, not a phased release. Other platform integrations alone are deferred. Use English only. No mandatory API budget or spending approval workflow; owner manages provider spending. Read docs/BRAND.md and the attached brand PDF before designing.
+## Owner Setup
+Provide GitHub repo access, Vercel project access, Supabase project access, `XAI_API_KEY` (from `https://console.x.ai`), optional custom domain, and optional Resend `EMAIL_API_KEY` for opt-in alerts. Never commit secrets. Owner manages xAI credits/spending directly.

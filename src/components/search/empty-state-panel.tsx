@@ -17,7 +17,7 @@ const CONFIG: Record<
     icon: Database,
   },
   pending_collection: {
-    title: "Official X API v2 collection is pending activation",
+    title: "xAI Grok x_search collection is pending activation",
     badge: "Pending Collection",
     icon: Clock,
   },

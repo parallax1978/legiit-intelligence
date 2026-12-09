@@ -204,7 +204,7 @@ export function SearchWorkbench({
                   setNextCursor(null);
                   setEmptyReason("platform_in_development");
                   setEmptyMessage(
-                    `${p.label.split(" ")[0]} integration is currently In Development. Only official X API v2 indexing is live at launch.`
+                    `${p.label.split(" ")[0]} integration is currently In Development. Only X (powered by xAI Grok x_search) is live at launch.`
                   );
                 }
               }}

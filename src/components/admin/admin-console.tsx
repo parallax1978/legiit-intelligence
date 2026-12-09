@@ -35,8 +35,9 @@ interface AdminOverviewData {
     created_at: string;
   }>;
   usageSummary: {
-    xEstimatedUsd: number;
-    openaiEstimatedUsd: number;
+    xaiSearchUsd: number;
+    xaiAiUsd: number;
+    totalXaiUsd: number;
     totalRequests: number;
     totalReturned: number;
     totalUniqueIngested: number;
@@ -202,7 +203,15 @@ export function AdminConsole() {
               onClick={() => void callControl({ action: "run_smoke_test" })}
               className="inline-flex items-center gap-1 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-3 py-1.5 text-xs font-medium cursor-pointer"
             >
-              <Activity className="h-3.5 w-3.5" /> X Smoke Test
+              <Activity className="h-3.5 w-3.5" /> Grok Smoke Test
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void callControl({ action: "trigger_discovery" })}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-3 py-1.5 text-xs font-medium cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Queue Discovery
             </button>
             <button
               type="button"
@@ -212,14 +221,6 @@ export function AdminConsole() {
             >
               <Play className="h-3.5 w-3.5" /> Run Worker Batch
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void callControl({ action: "reconcile_x_usage" })}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-3 py-1.5 text-xs font-medium cursor-pointer"
-            >
-              <RefreshCw className="h-3.5 w-3.5" /> Reconcile X Usage
-            </button>
           </div>
         </div>
       </div>
@@ -227,13 +228,13 @@ export function AdminConsole() {
       {/* Usage & Queue Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 tabular-nums">
         <div className="surface-card rounded-xl p-4">
-          <div className="text-xs text-[#667085]">Est. X API Spend</div>
-          <div className="mt-1 text-xl font-bold">${data.usageSummary.xEstimatedUsd.toFixed(4)}</div>
+          <div className="text-xs text-[#667085]">xAI Grok x_search Spend</div>
+          <div className="mt-1 text-xl font-bold">${data.usageSummary.xaiSearchUsd.toFixed(4)}</div>
         </div>
         <div className="surface-card rounded-xl p-4">
-          <div className="text-xs text-[#667085]">Est. OpenAI Spend</div>
+          <div className="text-xs text-[#667085]">xAI Grok AI Spend</div>
           <div className="mt-1 text-xl font-bold">
-            ${data.usageSummary.openaiEstimatedUsd.toFixed(4)}
+            ${data.usageSummary.xaiAiUsd.toFixed(4)}
           </div>
         </div>
         <div className="surface-card rounded-xl p-4">

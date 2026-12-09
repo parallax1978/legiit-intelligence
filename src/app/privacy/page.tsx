@@ -27,27 +27,25 @@ export default function PrivacyPage() {
 
         <section className="space-y-1.5">
           <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            2. Public X Data Processing & Deletion Compliance
+            2. Public X Data Processing &amp; Deletion Compliance
           </h2>
           <p>
-            Legiit Intelligence indexes only public English posts retrieved via the official X
-            API v2 when collection is enabled. We do not store raw media binaries or private
-            direct messages. If a post or account is deleted, protected, suspended, or requested
-            for removal, we propagate tombstones and redact stored content within 24 hours.
+            Legiit Intelligence indexes only public English posts retrieved via the xAI Grok API
+            (<code>api.x.ai</code>) with its native <code>x_search</code> tool when collection is
+            enabled. We do not store raw media binaries or private direct messages. If a post or
+            account is deleted, protected, suspended, or requested for removal, we propagate
+            tombstones and redact stored content within 24 hours.
           </p>
         </section>
 
         <section className="space-y-1.5">
           <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            3. Connected X Account Isolation
+            3. Tracked Own-Handle Workspace Isolation
           </h2>
           <p>
-            If you connect your X account via Official X OAuth 2.0 PKCE, we request least-privilege
-            read-only scopes (<code>tweet.read</code>, <code>users.read</code>,{" "}
-            <code>offline.access</code>). Access and refresh tokens are encrypted at rest with
-            AES-256-GCM. Own-account analytics are stored in isolated tables protected by
-            Postgres Row-Level Security and are never mixed into the public search index or
-            shared across users.
+            If you link your public X handle in your account workspace, public post metrics
+            retrieved via xAI Grok <code>x_search</code> are stored in isolated per-user tables
+            protected by Postgres Row-Level Security and are never shared across users.
           </p>
         </section>
 
@@ -56,19 +54,19 @@ export default function PrivacyPage() {
             4. AI Processing
           </h2>
           <p>
-            OpenAI inference APIs are used strictly for topic classification and grounded
-            citation summaries. X content is never used to train or fine-tune foundation models.
+            xAI Grok APIs are used for topic classification, natural-language filter translation,
+            grounded citation summaries, and qualitative content assessments. Verified numeric
+            metrics are always displayed separately from AI assessments.
           </p>
         </section>
 
         <section className="space-y-1.5">
           <h2 className="text-base font-semibold text-[#101828] dark:text-white">
-            5. Disconnect, Revoke & Account Deletion
+            5. Disconnect &amp; Account Deletion
           </h2>
           <p>
-            You may disconnect your X account (revoking OAuth tokens and purging private metrics)
-            or permanently delete your entire Legiit Intelligence account at any time from{" "}
-            <code>/account</code>.
+            You may remove any tracked handle (purging stored snapshots) or permanently delete your
+            entire Legiit Intelligence account at any time from <code>/account</code>.
           </p>
         </section>
       </div>

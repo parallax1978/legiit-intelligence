@@ -1,12 +1,18 @@
 import { NextResponse } from "next/server";
+import { z } from "zod";
 import { AuthError, requireAuthenticatedUser } from "@/lib/auth/session";
-import { decryptSecret, encryptSecret } from "@/lib/crypto/tokens";
-import { getServerEnv } from "@/lib/env";
-import { XOfficialProvider } from "@/lib/providers/x-official/client";
-import { refreshXOAuthToken } from "@/lib/providers/x-official/oauth";
+import { getSocialDataProvider } from "@/lib/providers/registry";
+import { assertCollectionAllowed, recordProviderUsage } from "@/lib/ingestion/pipeline";
 import { createServiceRoleClient } from "@/lib/supabase/server";
+import { sanitizeUsername } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
+const TrackHandleSchema = z.object({
+  username: z.string().min(1).max(30).optional(),
+  accountId: z.string().uuid().optional(),
+});
 
 export async function GET() {
   try {
@@ -36,128 +42,152 @@ export async function GET() {
       accounts: accounts ?? [],
       metrics: metrics ?? [],
       isolationNotice:
-        "Connected own-account metrics are strictly isolated to your account via RLS and are never added to the public search index.",
+        "Tracked own-handle snapshots are isolated to your account via RLS and refreshed via xAI Grok x_search. Non-public X click metrics are strictly Unavailable.",
     });
   } catch (err) {
     if (err instanceof AuthError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }
-    return NextResponse.json({ error: "Failed to load private analytics." }, { status: 500 });
+    return NextResponse.json({ error: "Failed to load tracked handle analytics." }, { status: 500 });
   }
 }
 
-export async function POST() {
+/**
+ * Links or refreshes a logged-in user's own public X @handle via xAI Grok x_search.
+ * Stores verified public metrics (impressions, likes, replies, reposts, quotes, bookmarks)
+ * isolated to user_id via RLS; private-only fields (URL clicks, profile clicks) remain NULL.
+ */
+export async function POST(request: Request) {
   try {
     const user = await requireAuthenticatedUser();
-    const env = getServerEnv();
-    const db = createServiceRoleClient();
-    if (!db || env.TOKEN_ENCRYPTION_KEY.length < 32) {
-      return NextResponse.json({ error: "OAuth encryption not configured." }, { status: 503 });
+    await assertCollectionAllowed();
+
+    let body: unknown = {};
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+    const parsed = TrackHandleSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json({ error: "Invalid request payload." }, { status: 400 });
     }
 
-    const { data: account } = await db
-      .from("connected_accounts")
-      .select(
-        "id, external_user_id, access_token_encrypted, refresh_token_encrypted, token_expires_at, status"
-      )
-      .eq("user_id", user.id)
-      .eq("status", "connected")
-      .maybeSingle();
+    const db = createServiceRoleClient();
+    if (!db) {
+      return NextResponse.json({ error: "Database unavailable." }, { status: 503 });
+    }
 
-    if (!account) {
+    const { data: xPlatform } = await db
+      .from("platforms")
+      .select("id")
+      .eq("slug", "x")
+      .single();
+    if (!xPlatform) {
+      return NextResponse.json({ error: "Platform row for X missing." }, { status: 500 });
+    }
+
+    let targetUsername = sanitizeUsername(parsed.data.username ?? "");
+    let accountId = parsed.data.accountId ?? null;
+
+    if (!targetUsername) {
+      const query = db
+        .from("connected_accounts")
+        .select("id, username")
+        .eq("user_id", user.id)
+        .eq("status", "connected");
+      const { data: existingAcc } = accountId
+        ? await query.eq("id", accountId).maybeSingle()
+        : await query.limit(1).maybeSingle();
+
+      if (!existingAcc) {
+        return NextResponse.json(
+          { error: "Enter a public X @handle to track your creator metrics." },
+          { status: 400 }
+        );
+      }
+      targetUsername = sanitizeUsername(String(existingAcc.username));
+      accountId = String(existingAcc.id);
+    }
+
+    const provider = getSocialDataProvider("x");
+    const lookup = await provider.lookupProfileByUsername(targetUsername);
+    await recordProviderUsage(lookup.usage, {
+      uniqueRecordsIngested: lookup.profile ? 1 : 0,
+    });
+
+    if (!lookup.profile) {
       return NextResponse.json(
-        { error: "No connected X account found. Connect your account first." },
+        { error: `Public X profile @${targetUsername} could not be found via Grok x_search.` },
         { status: 404 }
       );
     }
-
-    let accessToken = decryptSecret(
-      String(account.access_token_encrypted),
-      env.TOKEN_ENCRYPTION_KEY
-    );
-
-    // Refresh rotated access token if expired or within 2 minutes of expiry
-    const expiresAtMs = account.token_expires_at
-      ? new Date(String(account.token_expires_at)).getTime()
-      : 0;
-    if (
-      expiresAtMs <= Date.now() + 120_000 &&
-      account.refresh_token_encrypted &&
-      env.X_CLIENT_ID &&
-      env.X_CLIENT_SECRET
-    ) {
-      const currentRefresh = decryptSecret(
-        String(account.refresh_token_encrypted),
-        env.TOKEN_ENCRYPTION_KEY
+    if (lookup.profile.isProtected) {
+      return NextResponse.json(
+        { error: `@${targetUsername} is protected on X and cannot be tracked publicly.` },
+        { status: 403 }
       );
-      const refreshed = await refreshXOAuthToken({
-        refreshToken: currentRefresh,
-        clientId: env.X_CLIENT_ID,
-        clientSecret: env.X_CLIENT_SECRET,
-      });
-      accessToken = refreshed.access_token;
-      await db
-        .from("connected_accounts")
-        .update({
-          access_token_encrypted: encryptSecret(
-            refreshed.access_token,
-            env.TOKEN_ENCRYPTION_KEY
-          ),
-          refresh_token_encrypted: refreshed.refresh_token
-            ? encryptSecret(refreshed.refresh_token, env.TOKEN_ENCRYPTION_KEY)
-            : account.refresh_token_encrypted,
-          token_expires_at: new Date(
-            Date.now() + Math.max(60, refreshed.expires_in - 60) * 1000
-          ).toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", account.id);
     }
-
-    const xClient = new XOfficialProvider({
-      bearerToken: env.X_BEARER_TOKEN || accessToken,
-    });
-    const synced = await xClient.getConnectedUserOwnAnalytics(
-      accessToken,
-      String(account.external_user_id),
-      20
-    );
 
     const observedAt = new Date().toISOString();
-    for (const p of synced.posts) {
+    const { data: upsertedAccount, error: accErr } = await db
+      .from("connected_accounts")
+      .upsert(
+        {
+          user_id: user.id,
+          platform_id: xPlatform.id,
+          external_user_id: lookup.profile.externalId,
+          username: lookup.profile.username,
+          display_name: lookup.profile.displayName,
+          granted_scopes: ["grok_x_search:public_posts"],
+          access_token_encrypted: null,
+          status: "connected",
+          last_synced_at: observedAt,
+          sync_error: null,
+          updated_at: observedAt,
+        },
+        { onConflict: "user_id,platform_id,external_user_id" }
+      )
+      .select("id, username")
+      .single();
+
+    if (accErr || !upsertedAccount) {
+      return NextResponse.json({ error: "Failed to save tracked X handle." }, { status: 500 });
+    }
+
+    const timeline = await provider.getUserTimeline(lookup.profile.externalId, {
+      maxResults: 10,
+    });
+    await recordProviderUsage(timeline.usage, {
+      uniqueRecordsIngested: timeline.posts.length,
+    });
+
+    for (const p of timeline.posts) {
       await db.from("private_account_metrics").insert({
         user_id: user.id,
-        connected_account_id: account.id,
-        external_post_id: p.externalPostId,
-        post_text_excerpt: p.textExcerpt,
+        connected_account_id: upsertedAccount.id,
+        external_post_id: p.externalId,
+        post_text_excerpt: p.text.slice(0, 220),
         published_at: p.publishedAt,
         observed_at: observedAt,
-        impressions: p.impressions,
-        likes: p.likes,
-        replies: p.replies,
-        reposts: p.reposts,
-        quotes: p.quotes,
-        bookmarks: p.bookmarks,
-        url_link_clicks: p.urlLinkClicks,
-        user_profile_clicks: p.userProfileClicks,
-        metric_scope: p.metricScope,
-        authorized_fields: p.authorizedFields,
+        impressions: p.metrics.impressions,
+        likes: p.metrics.likes,
+        replies: p.metrics.replies,
+        reposts: p.metrics.reposts,
+        quotes: p.metrics.quotes,
+        bookmarks: p.metrics.bookmarks,
+        url_link_clicks: null,
+        user_profile_clicks: null,
+        metric_scope: "public",
+        authorized_fields: p.metrics.rawMetricKeys,
       });
     }
 
-    await db
-      .from("connected_accounts")
-      .update({
-        last_synced_at: observedAt,
-        sync_error: null,
-        updated_at: observedAt,
-      })
-      .eq("id", account.id);
-
     return NextResponse.json({
-      syncedCount: synced.posts.length,
-      privateFieldsAvailable: synced.privateFieldsAvailable,
-      note: synced.note,
+      accountId: upsertedAccount.id,
+      username: upsertedAccount.username,
+      syncedCount: timeline.posts.length,
+      note: `Synced ${timeline.posts.length} verified public English posts for @${upsertedAccount.username} via xAI Grok x_search. Private-only X click metrics remain Unavailable.`,
     });
   } catch (err) {
     if (err instanceof AuthError) {
@@ -166,9 +196,41 @@ export async function POST() {
     return NextResponse.json(
       {
         error:
-          err instanceof Error ? err.message : "Failed to sync connected X account metrics.",
+          err instanceof Error ? err.message : "Failed to sync tracked X handle via Grok x_search.",
       },
       { status: 502 }
     );
+  }
+}
+
+export async function DELETE(request: Request) {
+  try {
+    const user = await requireAuthenticatedUser();
+    const url = new URL(request.url);
+    const id = url.searchParams.get("id");
+    if (!id) {
+      return NextResponse.json({ error: "Missing tracked handle id." }, { status: 400 });
+    }
+    const db = createServiceRoleClient();
+    if (!db) return NextResponse.json({ error: "Database unavailable." }, { status: 503 });
+
+    await db
+      .from("private_account_metrics")
+      .delete()
+      .eq("connected_account_id", id)
+      .eq("user_id", user.id);
+
+    await db
+      .from("connected_accounts")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", user.id);
+
+    return NextResponse.json({ removed: true });
+  } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json({ error: "Failed to remove tracked X handle." }, { status: 500 });
   }
 }

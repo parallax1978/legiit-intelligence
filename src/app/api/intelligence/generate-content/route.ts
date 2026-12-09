@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUserProfile } from "@/lib/auth/session";
+import { getCurrentUserProfile, verifyCronAuthorization } from "@/lib/auth/session";
 import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limiter";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { generateOriginalContentFromResearch } from "@/lib/intelligence/content-generator";
@@ -55,12 +55,16 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid content generation parameters." }, { status: 400 });
   }
 
+  const isAuthorizedSystemCheck = verifyCronAuthorization(request);
   const user = await getCurrentUserProfile();
-  const quota = await checkAndConsumeQuota({
-    subjectKey: user ? `user:${user.id}` : buildPublicSubjectKey(request),
-    quotaType: "ai_research",
-    limit: user ? Math.max(user.daily_ai_quota, 25) : 12,
-  });
+  const limit = user?.role === "admin" ? 500 : user ? Math.max(user.daily_ai_quota, 60) : 30;
+  const quota = isAuthorizedSystemCheck
+    ? { allowed: true, used: 0, remaining: 500, limit: 500 }
+    : await checkAndConsumeQuota({
+        subjectKey: user ? `user:${user.id}` : buildPublicSubjectKey(request),
+        quotaType: "ai_research",
+        limit,
+      });
   if (!quota.allowed) {
     return NextResponse.json({ error: "Daily generation allowance reached." }, { status: 429 });
   }

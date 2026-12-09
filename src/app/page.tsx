@@ -18,6 +18,7 @@ export default async function HomePage() {
     executePostSearch({
       platform: "x",
       language: "en",
+      postType: "original",
       sortBy: "engagement_desc",
       limit: 6,
     }),
@@ -33,10 +34,19 @@ export default async function HomePage() {
           .from("research_sessions")
           .select("id, share_slug, title, turn_count, total_verified_sources, updated_at")
           .eq("is_public", true)
+          .gt("total_verified_sources", 0)
           .order("updated_at", { ascending: false })
-          .limit(6)
+          .limit(24)
       : Promise.resolve({ data: [] }),
   ]);
+
+  const seenTitles = new Set<string>();
+  const uniqueRecentSessions = (recentSessionsRes?.data ?? []).filter((s) => {
+    const norm = String(s.title ?? "").trim().toLowerCase();
+    if (!norm || seenTitles.has(norm)) return false;
+    seenTitles.add(norm);
+    return true;
+  }).slice(0, 6);
 
   const initialBusinessProfile: UserBusinessContext | null = bizProfileRow?.data
     ? {
@@ -54,7 +64,7 @@ export default async function HomePage() {
         isSignedIn={Boolean(user)}
         initialBusinessProfile={initialBusinessProfile}
         briefings={briefings}
-        recentSessions={(recentSessionsRes?.data ?? []) as never[]}
+        recentSessions={uniqueRecentSessions as never[]}
       />
 
       {/* Real Verified Exceptional Posts Discovered Recently (Supporting Evidence, not primary directory) */}

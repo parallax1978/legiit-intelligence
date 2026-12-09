@@ -61,14 +61,27 @@ const ALL_SECTIONS: ReportSectionKey[] = [
   "original_content",
 ];
 
+function truncateWordSafe(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const slice = text.slice(0, maxLen).trimEnd();
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace > Math.floor(maxLen * 0.7)) {
+    return `${slice.slice(0, lastSpace).replace(/[,;:\-–—]+$/, "")}…`;
+  }
+  return `${slice}…`;
+}
+
 function coerceStr(val: unknown, maxLen: number, fallback = ""): string {
-  if (typeof val === "string") return val.trim().slice(0, maxLen) || fallback;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed ? truncateWordSafe(trimmed, maxLen) : fallback;
+  }
   if (Array.isArray(val)) {
     const joined = val
       .map((v) => (typeof v === "string" ? v.trim() : v != null ? String(v) : ""))
       .filter(Boolean)
       .join("; ");
-    return joined.slice(0, maxLen) || fallback;
+    return joined ? truncateWordSafe(joined, maxLen) : fallback;
   }
   if (typeof val === "number" || typeof val === "boolean") {
     return String(val).slice(0, maxLen);
@@ -367,7 +380,7 @@ const ReportSchema = z.preprocess(
     headline: zStr(180, "Live X Intelligence Report"),
     executiveSummary: zStr(1600, "Intelligence summary synthesized from verified public X posts."),
     factVsAiNotice: zStr(
-      300,
+      500,
       "Observed facts, quotes, and numerical metrics come directly from verified public X posts retrieved via xAI Grok x_search. Qualitative explanations, patterns, and recommendations are AI assessments."
     ),
     keyDiscoveries: resilientArray(KeyDiscoveryItemSchema, 6),

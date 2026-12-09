@@ -559,6 +559,36 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       return { digestsSent: sentCount };
     }
 
+    case "agent_follow_up_lead": {
+      await assertCollectionAllowed();
+      const leadTopic = String(job.payload.lead_topic ?? "").trim();
+      if (!leadTopic) return { skipped: true };
+      const provider = getSocialDataProvider("x");
+      const searchRes = await provider.searchPosts(leadTopic, { maxResults: 8 });
+      const ingested = await ingestNormalizedBatch({
+        profiles: searchRes.profiles,
+        posts: searchRes.posts,
+      });
+      await recordProviderUsage(searchRes.usage, {
+        uniqueRecordsIngested: ingested.uniqueNewPosts,
+        jobId: job.id,
+      });
+      return {
+        leadTopic,
+        fetched: searchRes.posts.length,
+        uniqueNewPosts: ingested.uniqueNewPosts,
+        discoveredAuthors: ingested.discoveredAuthorExternalIds.length,
+      };
+    }
+
+    case "agent_emerging_topics":
+    case "agent_opportunity_scout":
+    case "agent_refresh_briefings": {
+      const { runAutonomousAgentCycle } = await import("@/lib/intelligence/agents");
+      const res = await runAutonomousAgentCycle();
+      return res as Record<string, unknown>;
+    }
+
     default:
       return { skipped: true, reason: `Unhandled job type: ${job.job_type}` };
   }

@@ -55,6 +55,9 @@ const AdminActionSchema = z.discriminatedUnion("action", [
     action: z.literal("trigger_discovery"),
   }),
   z.object({
+    action: z.literal("run_intelligence_agent"),
+  }),
+  z.object({
     action: z.literal("run_smoke_test"),
   }),
   z.object({
@@ -278,6 +281,12 @@ export async function POST(request: Request) {
           metadata: scheduled,
         });
         return NextResponse.json({ ok: true, scheduled });
+      }
+
+      case "run_intelligence_agent": {
+        const { runAutonomousAgentCycle } = await import("@/lib/intelligence/agents");
+        const agentRes = await runAutonomousAgentCycle();
+        return NextResponse.json({ ok: true, agent: agentRes });
       }
 
       case "run_smoke_test": {

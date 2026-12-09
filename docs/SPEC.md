@@ -1,38 +1,42 @@
 # Product Specification — Legiit Intelligence
 
-Product name: Legiit Intelligence. English interface and English indexed content only. Audience: content creators, marketers and business owners. X first; Facebook, Instagram, TikTok, YouTube marked In Development. Free public launch, no billing. Goal: search individual public posts and discover unknown creators, not manually configured competitor feeds.
+## 1. Core Product Identity
+**Legiit Intelligence** is an autonomous, AI-powered social media intelligence and research platform (English only, free launch, zero billing). It eliminates the manual labor of discovering what content performs well, understanding why it performs well, and deciding what original content to create next.
 
-## Permanent Provider Architecture (xAI Grok API)
-The official X API (`api.x.com`, `X_BEARER_TOKEN`, X OAuth 2.0) and separate OpenAI API dependencies are **permanently removed** from the Legiit Intelligence architecture. Legiit Intelligence uses the **first-party xAI Grok API (`https://api.x.ai`) authenticated with `XAI_API_KEY`** exclusively for both live public X data acquisition (`POST /v1/responses` with native `x_search`) and AI research/analysis (`POST /v1/chat/completions`, default model `grok-4.20-0309-non-reasoning`).
+- **Not a directory or generic analytics dashboard**: Traditional search filters, creator directories, and watchlists exist strictly as secondary tools. The primary experience is a **natural-language, conversational autonomous research engine** paired with an **immediately useful live intelligence feed**.
+- **Self-expanding knowledge base**: Supabase Postgres stores permitted verified posts, creators, scores, sessions, and autonomous intelligence briefings so every research run enriches future research.
+- **Platform status**: X is live via the **xAI Grok API (`api.x.ai` + native `x_search`)**. Facebook, Instagram, TikTok, and YouTube are visibly marked **In Development** and disabled by feature flags.
 
-## User experience
-Responsive premium research interface, accessible light/dark themes, search-first homepage, public trending feed, topic and creator pages, post detail with original canonical `x.com` link and timestamped metrics. Search exact keywords and semantic topics; Grok natural-language assistant translates requests into validated read-only filters and cites actual indexed records. Filters: date, language, content format, original/reply/quote/repost, followers, views, likes, replies, reposts, bookmarks where available, engagement, outlier, velocity, acceleration. Sort and cursor paginate; saved searches, bookmarks, watchlists, opt-in alerts. Empty states distinguish no matches, insufficient coverage, pending collection and provider failure. Never fabricate results. Public SEO pages only for substantive real content, canonical URLs, sitemap, noindex thin pages. Registration, login, password reset, account deletion, privacy/terms reflecting actual processing. Public access rate-limited; signed-in users have configurable quotas, not paid tiers.
+## 2. Exclusive xAI Grok Intelligence Engine (`XAI_API_KEY`)
+The official X API (`api.x.com`, `X_BEARER_TOKEN`, X OAuth 2.0) and separate OpenAI dependencies are permanently excluded.
+- **Live X Discovery (`POST /v1/responses` + `x_search`)**: Multi-query discovery (`x_keyword_search`, `x_semantic_search`), creator lookups (`x_user_search`), creator timelines (`allowed_x_handles`), and metric refreshes (`x_thread_fetch`) with `tool_choice: "required"`, strict JSON Schema structured outputs, fetch-count validation, and `url_citation` ID grounding.
+- **Agentic Research & Analysis (`POST /v1/chat/completions`, `grok-4.20-0309-non-reasoning`)**: Intent interpretation, query strategy, semantic relevance gating, adaptive refinement, theme/hook/narrative synthesis, content opportunity recommendations, original content creation, and multi-turn conversation continuity.
 
-## Growth
-Free public X username grader with on-demand live Grok `x_search` indexing, verified deterministic creator reports, clearly separated `AI Assessment (Grok)` qualitative content insights, shareable SVG achievement cards, public niche leaderboards, referral attribution, and configurable research allowances. Users request new creators; deduplicate and queue requests for Grok `x_search` indexing. Tracked own-handle workspace (`/account`) lets logged-in users link and refresh their own public X `@handle` via Grok `x_search` into an RLS-isolated workspace while honestly labeling non-public click metrics as `Unavailable`.
+## 3. Multi-Step Autonomous Research Pipeline
+Every substantial natural-language research request runs an adaptive multi-step workflow:
+1. **Intent & Strategy Planning**: Parse objective, entities, synonyms, strict inclusion/exclusion criteria, and adaptive output sections; incorporate conversation history and optional user business context.
+2. **Database Knowledge Reuse**: Query existing verified posts/creators in Supabase for immediate signal.
+3. **Multi-Query Live `x_search` Execution**: Run targeted Grok `x_search` queries across diverse angles.
+4. **Non-Negotiable Semantic Relevance Gate**: Score every candidate (`central`, `supporting`, `tangential`, `irrelevant`) against the user's true subject & objective; **reject irrelevant/tangential posts before performance ranking**.
+5. **Adaptive Refinement Loop**: If accepted high-relevance results are thin or reveal promising sub-topics/creators, automatically rewrite queries and execute a follow-up `x_search` round rather than returning weak results.
+6. **Deduplication, Persistence & Follow-Up Leads**: Deduplicate by `(platform_id, external_id)`, persist verified public findings & discovered creators into Supabase, and queue bounded background follow-up leads.
+7. **Adaptive Intelligence Report**: Produce only the sections relevant to the user's question (Executive Summary, Key Discoveries, Emerging Topics, Recurring Narratives, Winning Hooks, Controversial Opinions, Audience Frustrations, Frequent Questions, Formats, Notable/Unknown Creators, Performance Evidence & Why It Works, Actionable Content Opportunities, Original Content Ideas, Verified Source Links).
+8. **Strict Fact vs. AI Separation**: Observed numbers and source URLs are clearly labeled as verified evidence; missing metrics stay `NULL` / `Unavailable`; AI explanations and opportunities are explicitly labeled as AI assessments.
 
-## Architecture
-Next.js 15 App Router, strict TypeScript, Tailwind CSS, Vercel web/API/cron, Supabase Postgres/Auth/RLS/Queues, full-text GIN search and pgvector column, GitHub CI, Vitest and Playwright. Use bounded queue workers (`FOR UPDATE SKIP LOCKED`); never run unbounded loops in web requests.
-- **Data Acquisition (`XaiGrokProvider`)**: Calls `POST https://api.x.ai/v1/responses` with `tools: [{ type: "x_search", ... }]`, `tool_choice: "required"`, and strict JSON Schema structured outputs across:
-  - `x_keyword_search` / `x_semantic_search` for English topic discovery and post ingestion
-  - `x_user_search` for live creator metadata (`followers_count`, `display_name`, `bio`, `verified_type`)
-  - `allowed_x_handles` timeline retrieval for creator recent posts
-  - `x_thread_fetch` for post metric refresh and compliance tombstone checks
-- **Anti-hallucination & integrity**: Rejects responses where tool telemetry reports 0 fetched posts/users; cross-checks every returned post ID against `url_citation` annotations; keeps all unobserved metrics strictly `NULL`; records exact USD cost via `usage.cost_in_usd_ticks / 1e10`.
-- **AI Intelligence (xAI Grok)**: Uses `POST https://api.x.ai/v1/chat/completions` (`XAI_API_KEY`) for natural-language filter translation, grounded synthesis with `<untrusted_post>` prompt-injection isolation, batch topic classification (cached by content hash/model/prompt version), and clearly separated qualitative creator content assessments. No LLM required for deterministic numeric metrics.
-- **Modular Platform Registry**: Future adapters (`facebook`, `instagram`, `tiktok`, `youtube`) disabled by feature flags and visibly marked `In Development`.
-- **Developer Interfaces**: REST API (`/api/v1/*`) with SHA-256 hashed scoped tokens and rate limits; read-only MCP endpoint (`/api/mcp`) with identical authorization and quotas.
+## 4. Conversational Research & Content Opportunity Engine
+- **Multi-turn persistent sessions** (`/research`, `/research/[slug]`): Preserves prior findings, sources, and context across follow-up prompts ("Which of these appeal most to small business owners?", "Investigate the third topic further", "Give me 10 original Facebook posts based on this research").
+- **Shareable intelligence reports**: Every session has a shareable URL (`/research/[slug]`) supporting viral distribution.
+- **Natural-language business personalization**: Users describe their business, audience, interests, and objectives in plain English (no manual keyword or watchlist configuration).
+- **Content Opportunity Engine & Original Content Generator**: Evaluates verified audience discussions against the user's business and outputs structured opportunities (`proposedTopic`, `intendedAudience`, `suggestedHook`, `recommendedFormat`, `whyOpportunityExists`, `supportingResearch`, `supportingSourceUrls`, `lifecycleStage: emerging | established | declining`) plus one-click original post/thread/script generation (never blindly rewriting someone else's viral post).
 
-## Data model
-Migrations (`0001`–`0006`) for platforms, profiles (unique platform/external ID), posts (unique platform/external ID, author, text, format, language, published_at, canonical URL, deletion state), post_metrics (observed_at, nullable individual counts), profile_metrics, baselines, scores (version, sample size, confidence), topics, post_topics, discovery_queries, jobs, provider_usage, user_profiles, connected_accounts, private_account_metrics, saved_searches, bookmarks, alerts, referrals, API tokens, audit_events, feature_flags, deletion_requests. Store external IDs as strings; UTC timestamps; missing metrics NULL not zero. Enforce tenant isolation with RLS on all 30 tables; service role only server-side. Support 24-hour deletion propagation, tombstones and retention configuration.
+## 5. Immediately Useful Homepage & Autonomous Background Agents
+- **Homepage (`/`)**: Prominent natural-language research hero + inline plain-English business personalization + live autonomous intelligence feed (Trending Right Now, Emerging Topics, Actionable Content Opportunities, Interesting Conversations, Recent Exceptional Posts, Growing Narratives).
+- **Background Intelligence Agents (`/api/cron/agents` + durable Postgres job queue)**: Continuously run without user initiation to discover emerging topics, monitor narratives, identify winning hooks, scout unknown creators, follow up on research leads, and refresh live homepage briefings.
 
-## Autonomous discovery
-Seed 100 broad English topics automatically, generate diverse query variants, schedule searches with date windows. Ingest unique posts, discover authors, enrich live follower counts via `x_user_search`, retrieve representative timelines, classify topics with Grok, and refresh fresh post metrics via `x_thread_fetch` for velocity/acceleration snapshots. Track query yield, duplication, freshness, diversity and exact xAI USD spend; allocate ~80% to high-yield queries and ~20% to exploration. Deduplicate jobs, lease with expiry, retry transient errors with jitter, dead-letter permanent failures, halt cleanly on xAI credit exhaustion (`402` or credit-depleted `403`).
+## 6. Deterministic Metrics (Preserved Without Blocking Intelligence)
+- Retains reproducible Engagement, Engagement Rate, Outlier Score, Velocity, Acceleration, and Creator Grade calculations (`v1.0.0`) whenever verified numerical snapshots exist.
+- Never blocks research when exact numbers are unavailable — marks unavailable metrics transparently and continues delivering high-signal qualitative intelligence grounded in verified source posts.
 
-## Scoring
-Default engagement = likes + replies + reposts + quotes (non-overlapping); missing counts remain `NULL`, never mixed with zero. Outlier = observed performance / median of comparable same-author posts (prefer views when available, else engagement; provisional lifetime comparison clearly labeled when age-matched snapshots are unavailable; zero denominator => unavailable). Velocity = change in comparable metric / elapsed hours across snapshots; acceleration = difference in consecutive velocities / elapsed midpoint hours; corrections flagged, never silently clamped. Engagement rate = engagement/views; follower efficiency = engagement/followers. Topic trend compares equal windows of unique posts, independent creators and engagement. Versioned deterministic formulas (`v1.0.0`) with unit tests.
-
-## Admin and operations
-Role-protected admin dashboard (`/admin`, `ADMIN_EMAILS=info@superstarseo.com`): job status, queue depth, provider health, collection yield, duplicate rates, exact xAI `x_search` & AI spend, live `Grok Smoke Test`, `Queue Discovery`, `Run Worker Batch`, feature flags, user quotas, compliance tombstones, audit logs, and Emergency Stop. Owner manages xAI credits/spending directly at `https://console.x.ai` with no mandatory monetary caps.
-
-Build all specified X and platform-independent features in one complete build, not a phased release. Other platform integrations alone are deferred. English only. Read `docs/BRAND.md` and `docs/Legiit-Brand-Guidelines-2026.png` before designing.
+## 7. Security, Compliance, Growth & Acceptance Criteria
+- Free public launch, zero billing/Stripe, Supabase Auth, Postgres RLS on all tables (including `research_sessions`, `research_turns`, `intelligence_briefings`, `user_business_profiles`), server-side admin RBAC (`ADMIN_EMAILS=info@superstarseo.com`), 24h tombstone deletion propagation, scoped REST/MCP APIs, referral attribution, and public profile grader (`/grader`).
+- Must pass **all 12 mandatory live end-to-end research acceptance tests** evaluated on real research quality using live xAI Grok data.

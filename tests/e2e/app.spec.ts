@@ -34,10 +34,11 @@ test.describe("Legiit Intelligence — Desktop & Mobile Launch Verification", ()
     );
   });
 
-  test("public pages (platforms, grader, leaderboards, developers, privacy, terms) render cleanly", async ({
+  test("public pages (research, platforms, grader, leaderboards, developers, privacy, terms) render cleanly", async ({
     page,
   }) => {
     for (const route of [
+      "/research",
       "/platforms",
       "/grader",
       "/leaderboards",

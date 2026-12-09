@@ -216,6 +216,14 @@ export function AdminConsole() {
             <button
               type="button"
               disabled={busy}
+              onClick={() => void callControl({ action: "run_intelligence_agent" })}
+              className="inline-flex items-center gap-1 rounded-lg brand-gradient px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+            >
+              <Play className="h-3.5 w-3.5" /> Run Intelligence Agent
+            </button>
+            <button
+              type="button"
+              disabled={busy}
               onClick={() => void callControl({ action: "trigger_worker" })}
               className="inline-flex items-center gap-1 rounded-lg border border-[#D0D5DD] dark:border-[#344054] px-3 py-1.5 text-xs font-medium cursor-pointer"
             >

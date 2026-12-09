@@ -1,20 +1,22 @@
-# Implementation and Launch Gates — xAI Grok Architecture
+# Launch Gates & Mandatory Acceptance Tests — Legiit Intelligence
 
-1. Inspect current xAI documentation (`https://docs.x.ai/developers/tools/x-search`) and empirically verify what `api.x.ai/v1/responses` (`x_search`) and `api.x.ai/v1/chat/completions` retrieve. Record verified fields, unavailable fields (`NULL`), latency, and actual costs in `docs/XAI_GROK_CAPABILITIES.md`. Implement a bounded live smoke test (`pnpm smoke:x`).
-2. Scaffold repository, CI, env validation (`XAI_API_KEY`), migrations (`0001`–`0006`), RLS on all 30 tables, and Supabase Auth. Implement `XaiGrokProvider`, durable Postgres jobs, usage ledger (`cost_in_usd_ticks`), idempotent ingestion, and deletion tombstones. Run unit and integration tests.
-3. Implement search, deterministic scoring, creator/topic/post pages, public trending feed, live on-demand Grok Profile Grader with clearly separated `AI Assessment (Grok)`, tracked own-handle benchmarking, saved items, referrals, read-only REST/MCP APIs, and admin controls. Mark deferred platforms (`Facebook`, `Instagram`, `TikTok`, `YouTube`) visibly `In Development` without fabricated results.
-4. Deploy to Vercel + Supabase; run Playwright browser tests at desktop (`1280x800`) and mobile (`390x844`) widths. Verify RLS tenant isolation, secret hygiene, prompt-injection neutralization, SQLi/XSS protection, duplicate ingestion prevention, cron authorization, and deletion propagation.
-5. Verify live production health, live Grok `x_search` ingestion, live search, live Grok AI Research Assistant, live Grader, and CI green. If the owner's xAI account exhausts credits, halt cleanly and prompt the owner to replenish credits at `https://console.x.ai`.
+## Architecture & Launch Gates
+1. **xAI Grok Exclusive Engine (`XAI_API_KEY`)**: All live X discovery (`api.x.ai/v1/responses` + `x_search`) and agentic intelligence analysis (`api.x.ai/v1/chat/completions`) run solely on xAI Grok with zero Official X API (`api.x.com`, `X_BEARER_TOKEN`) or OpenAI dependencies.
+2. **Self-Expanding Database (`0001`–`0007`)**: All 34 Postgres tables live on Supabase with RLS enabled on every table (`research_sessions`, `research_turns`, `intelligence_briefings`, `user_business_profiles` plus core index, scoring, queue, and compliance tables).
+3. **Autonomous Multi-Step Research Pipeline**: Intent planning -> DB knowledge reuse -> multi-query live `x_search` -> strict semantic relevance filtering (rejecting irrelevant/tangential posts before ranking) -> automatic refinement on thin/low-quality hits -> deduplication & DB persistence -> adaptive structured intelligence report -> conversational multi-turn continuity -> original content generation.
+4. **Autonomous Background Intelligence Agents**: Scheduled via Vercel Cron (`/api/cron/agents`, `/api/cron/discover`, `/api/cron/worker`) and Admin controls to continuously generate live intelligence briefings and expand the database without user initiation.
+5. **Research-First Branded UX**: Legiit brand design (`Inter`, `#8A12DC`, `#EB47AC`, `#101828`, `#FFFFFF`, official Legiit logo), natural-language primary interface, immediately useful live homepage briefings, shareable research reports (`/research/[slug]`), natural-language business personalization, and secondary explore tools. Deferred platforms (`Facebook`, `Instagram`, `TikTok`, `YouTube`) visibly `In Development`. Zero billing.
 
-## Acceptance Criteria
-- Fresh real English X posts retrieved via xAI Grok `x_search` visible with valid canonical `https://x.com/.../status/...` URLs.
-- Keyword, topic, creator, and metric filter results match database records accurately.
-- Unknown authors discovered automatically; repeated ingestion does not duplicate posts.
-- Scheduled cron endpoints (`/api/cron/discover`, `/api/cron/worker`, `/api/cron/compliance`, `/api/cron/alerts`) run headlessly without browser sessions.
-- Deterministic metrics and scores reproduce from snapshots; unobserved values stay `NULL` / `Unavailable`; qualitative Grok AI assessments are visibly distinguished from verified metrics.
-- Admin console & APIs inaccessible to normal/anonymous users; zero private data or secrets exposed.
-- Future platforms visibly `In Development`; zero billing/Stripe code; zero runtime fixtures; zero `api.x.com` / `X_BEARER_TOKEN` / OpenAI mandatory dependencies.
-- Desktop + mobile E2E green; GitHub CI green.
-
-## Owner Setup
-Provide GitHub repo access, Vercel project access, Supabase project access, `XAI_API_KEY` (from `https://console.x.ai`), optional custom domain, and optional Resend `EMAIL_API_KEY` for opt-in alerts. Never commit secrets. Owner manages xAI credits/spending directly.
+## 12 Mandatory End-to-End Acceptance Tests (Evaluated on Real Research Quality)
+- **TEST 1 (Strict Relevance — SEO)**: Search for SEO and verify genuinely relevant SEO findings with zero unrelated gardening, generic marketing, or hashtag-spam content.
+- **TEST 2 (Controversial AI Discussions)**: Discover current controversial discussions about AI autonomously without manually supplied creators.
+- **TEST 3 (Recurring Themes)**: Identify recurring themes across multiple independent real X sources.
+- **TEST 4 (Content Opportunities)**: Generate original business-aligned content opportunities supported by real canonical source material (with topic, audience, hook, format, rationale, lifecycle stage, and source URLs).
+- **TEST 5 (Unknown Creator Discovery)**: Discover previously unknown relevant creators automatically during research.
+- **TEST 6 (Multi-Turn Conversation)**: Complete a multi-turn research conversation preserving session context, findings, and sources (including generating original platform-adapted posts from prior findings).
+- **TEST 7 (Automatic Query Refinement)**: Automatically detect weak/low-relevance initial results and execute a refined follow-up search round.
+- **TEST 8 (Autonomous Background Agents)**: Execute background intelligence agents without user initiation and verify generated live briefings + newly persisted findings.
+- **TEST 9 (Self-Expanding Persistence & Reuse)**: Verify permitted findings persist to Supabase and are actively reused in subsequent research sessions.
+- **TEST 10 (Graceful Handling of Unavailable Metrics)**: Deliver high-value intelligence with clearly labeled `Unavailable` metrics and separated AI assessments when exact numerical stats are missing.
+- **TEST 11 (Zero-Setup New User Value)**: Verify a brand-new user / visitor gets immediate actionable intelligence on `/` without configuring watchlists, competitors, or keywords.
+- **TEST 12 (Zero Official X API Dependency)**: Verify codebase, env, health endpoint, and runtime have zero mandatory dependency on `api.x.com`, `X_BEARER_TOKEN`, or official X OAuth credentials.

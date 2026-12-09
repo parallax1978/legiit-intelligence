@@ -195,9 +195,9 @@ describe("autonomous discovery guardrails", () => {
         contentOpportunities: [idea],
       },
     });
-    const insert = vi.fn((_row: Record<string, unknown>) => ({
+    const insert = vi.fn().mockReturnValue({
       select: () => ({ maybeSingle: async () => ({ data: { id: "spotlight" } }) }),
-    }));
+    });
     const retire = {
       eq: vi.fn().mockReturnThis(),
       is: vi.fn().mockReturnThis(),
@@ -211,7 +211,7 @@ describe("autonomous discovery guardrails", () => {
 
     await expect(runSingleIntelligenceAgentMission(mission)).resolves.toMatchObject({ briefingId: "spotlight" });
     expect(retire.eq).toHaveBeenCalledWith("structured_findings->>evidenceMode", "single_example");
-    const saved = insert.mock.calls[0]![0];
+    const saved = insert.mock.calls[0]![0] as Record<string, unknown>;
     expect(saved).toMatchObject({
       executive_summary: idea.proposedTopic,
       title: idea.proposedTopic,
@@ -221,7 +221,7 @@ describe("autonomous discovery guardrails", () => {
     expect(saved.structured_findings).not.toHaveProperty("keyDiscoveries");
 
     const details = saved.structured_findings as Record<string, unknown>;
-    let rows = [{ ...saved, id: "spotlight" }];
+    let rows: Record<string, unknown>[] = [{ ...saved, id: "spotlight" }];
     const read = {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),

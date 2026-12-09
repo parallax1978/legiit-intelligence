@@ -609,12 +609,15 @@ async function evaluateSemanticRelevance(params: {
   costUsd: number;
 }> {
   if (params.candidates.length === 0) {
+    const cleanFallback =
+      params.plan.initialQueries[1] ??
+      `${params.plan.coreSubject} ${params.plan.subtopics[0] ?? "tips"}`.trim();
     return {
       accepted: [],
       rejected: [],
       shouldRefineSearch: true,
-      refinementReason: "Zero candidate posts returned; broadening search phrasing.",
-      refinedQuery: `${params.plan.coreSubject} discussion insights lessons`,
+      refinementReason: "Zero candidate posts returned; broadening to targeted topic search.",
+      refinedQuery: cleanFallback,
       costUsd: 0,
     };
   }
@@ -994,7 +997,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
     ...planRes.data,
     initialQueries:
       params.initialQueryOverride
-        ? [params.initialQueryOverride]
+        ? [params.initialQueryOverride, ...planRes.data.initialQueries]
         : planRes.data.initialQueries.length > 0
           ? planRes.data.initialQueries
           : [planRes.data.coreSubject || cleanPrompt.slice(0, 100)],
@@ -1116,7 +1119,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
 
         const remainingForRound2 = Math.max(20_000, Math.min(28_000, 44_000 - (Date.now() - startedAt)));
         const res = await provider.searchPosts(cleanSearchQuery, {
-          maxResults: round === 2 ? Math.min(policy.maxResultsPerSearch, 6) : policy.maxResultsPerSearch,
+          maxResults: round === 2 ? Math.min(policy.maxResultsPerSearch, 8) : policy.maxResultsPerSearch,
           maxTurns: policy.maxSearchTurns,
           timeoutMs: round === 1 ? 26_000 : remainingForRound2,
         });

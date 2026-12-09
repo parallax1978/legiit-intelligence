@@ -8,14 +8,20 @@ A post must match the topic and have a provider citation for the exact X status.
 
 A post without a reliable historical comparison may qualify on audience evidence for a known creator with at most 25,000 followers. The observed figures must show at least 10,000 views and 3× the follower count, 500 likes and 5% of the follower count, or 100 reposts and 2% of the follower count. Larger creators and creators with unknown audience size need a historical comparison.
 
+Discovery asks Grok to search for posts with observed engagement. When a promising post needs corroboration, Grok can look up the public creator profile or check the original post by status ID. The performance rules apply after the relevance check regardless of how the post was found.
+
 Qualification is applied before the engine can analyze hooks or recommend a draft and before autonomous discovery publishes a briefing. Every qualifying source carries its qualifying metric, observation date, known audience size, and comparison sources where applicable. Observed metrics describe a snapshot supplied by Grok. A high response does not establish that a specific hook caused it.
 
 ## Sparse evidence and database growth
 
-The engine refines live searches when few posts qualify. Search depth, author lookups, and synthesis are bounded to keep requests responsive. A limited sample or provider failure can produce an insufficient-evidence result. Missing numbers never supply qualifying performance.
+The engine refines live searches when few posts qualify. Content ideas and examples may expand from seven to 14 days when no shorter or explicit period was requested. Search depth, author lookups, and synthesis are bounded to keep requests responsive. A limited sample or provider failure can produce an insufficient-evidence result. Missing numbers never supply qualifying performance.
 
 Research persists topical, qualified examples and may refresh supporting observations after new retrieval. Older records without proof remain available as historical data. When a main or comparison source is removed from the index, sessions that relied on those posts and their subsequent turns are withheld. Briefings and performance-only views apply the same verification policy.
 
 ## Release validation
 
 Exercise live research across several industries. Compare recommendations against the original linked posts. Record how many qualify, whether the display matches their observed metrics and the comparison record, and cases where the app returns insufficient evidence. Check that an older or unqualified post cannot re-enter through a followed-up report, search shortcut, or cached briefing.
+
+## Homepage content spotlight
+
+When exactly one post qualifies for the content ideas mission, the homepage can show one specific idea inspired by that post. A spotlight has one active X link, a suggested opener and format, and the saved performance proof for that example. The display labels it as a single example. A spotlight does not replace a still-eligible brief supported by multiple authors. Trend and debate briefings continue to require three independent authors in the sample and at least two authors cited for the summary.

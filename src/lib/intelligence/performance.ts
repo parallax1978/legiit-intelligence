@@ -32,14 +32,36 @@ type ObservedPost = Pick<RelevanceEvaluatedPost,
   "externalId" | "authorUsername" | "canonicalUrl" | "citationUrl" |
   "publishedAt" | "metricsObservedAt" | "contentFormat" | "postType" |
   "impressions" | "likes" | "reposts" | "replies" | "quotes" | "bookmarks"
-> & { authorVerification?: AuthorVerification };
+> & { authorVerification?: AuthorVerification; authorCitationUrl?: string };
 
 type QualificationOptions = {
   audience?: "any" | "smaller";
   maxAuthorLookups?: number;
   timeoutMs?: number;
   now?: number;
+  excludeLookupAuthors?: ReadonlySet<string>;
 };
+
+type QualificationGap =
+  | "metricFloor"
+  | "audienceUnverified"
+  | "authorUnverified"
+  | "comparisonUnavailable"
+  | "notExceptional"
+  | "checkUnavailable";
+
+type QualificationDiagnostics = Record<QualificationGap, number>;
+type Evaluation = {
+  proof: PerformanceQualification | null;
+  canCheckCreator: boolean;
+  gap?: QualificationGap;
+};
+
+function hasAbsoluteScale(source: RelevanceEvaluatedPost) {
+  return PERFORMANCE_METRICS.some((metric) =>
+    (getPerformanceCount(source, metric) ?? 0) >= PERFORMANCE_RULES[metric].absoluteFloor
+  );
+}
 
 function observedPostAge(post: ObservedPost, now: number) {
   const publishedAt = Date.parse(post.publishedAt);
@@ -55,15 +77,22 @@ function verifyAuthor(post: ObservedPost): AuthorVerification | null {
   if (citation.author === null && post.authorVerification === "handle_scoped_timeline") {
     return "handle_scoped_timeline";
   }
+  if (citation.author === null && post.authorVerification === "exact_id_named_citation") {
+    const namedCitation = parsePerformancePostLink(post.authorCitationUrl);
+    if (namedCitation?.id === post.externalId && namedCitation.author === post.authorUsername.toLowerCase()) {
+      return "exact_id_named_citation";
+    }
+  }
   return null;
 }
 
 function qualifyPost(
-  target: RelevanceEvaluatedPost & Pick<ObservedPost, "authorVerification">,
+  target: RelevanceEvaluatedPost & Pick<ObservedPost, "authorVerification" | "authorCitationUrl"> &
+    Pick<PerformanceQualification, "followerObservation">,
   history: readonly ObservedPost[],
   now: number,
   audience: QualificationOptions["audience"],
-): { proof: PerformanceQualification | null; canCheckCreator: boolean } {
+): Evaluation {
   const rejected = { proof: null, canCheckCreator: false };
   const followers = isObservedCount(target.authorFollowersCount) ? target.authorFollowersCount : null;
   const targetAge = observedPostAge(target, now);
@@ -71,18 +100,21 @@ function qualifyPost(
       (target.relevanceLevel !== "central" && target.relevanceLevel !== "supporting") ||
       !targetAge || !target.metricsObservedAt || !hasConsistentPerformanceCounts(target) ||
       !hasEligiblePerformanceReach(target) ||
-      (audience === "smaller" && followers !== null && followers > SMALL_CREATOR_FOLLOWER_LIMIT) ||
       !PERFORMANCE_METRICS.some((metric) =>
         (getPerformanceCount(target, metric) ?? 0) >= PERFORMANCE_RULES[metric].relativeFloor
-      )) return rejected;
+      )) return { ...rejected, gap: "metricFloor" };
+  if (audience === "smaller" && followers !== null && followers > SMALL_CREATOR_FOLLOWER_LIMIT) {
+    return { ...rejected, gap: "notExceptional" };
+  }
 
   const author = target.authorUsername.toLowerCase();
   const citation = parsePerformancePostLink(target.citationUrl);
   if (!citation || target.canonicalUrl !== target.citationUrl || citation.id !== target.externalId ||
-      (citation.author !== null && citation.author !== author)) return rejected;
+      (citation.author !== null && citation.author !== author)) return { ...rejected, gap: "authorUnverified" };
   const authorVerification = verifyAuthor(target);
-  if (!authorVerification || (audience === "smaller" && followers === null)) {
-    return { proof: null, canCheckCreator: true };
+  if (!authorVerification) return { proof: null, canCheckCreator: true, gap: "authorUnverified" };
+  if (audience === "smaller" && followers === null) {
+    return { proof: null, canCheckCreator: true, gap: "audienceUnverified" };
   }
   const targetPublishedAt = Date.parse(target.publishedAt);
   const maxAge = targetAge + Math.max(4 * HOUR_MS, targetAge / 2);
@@ -103,7 +135,9 @@ function qualifyPost(
     observedAt: target.metricsObservedAt,
     authorUsername: target.authorUsername,
     authorVerification,
+    ...(authorVerification === "exact_id_named_citation" ? { authorCitationUrl: target.authorCitationUrl } : {}),
     postId: target.externalId,
+    ...(target.followerObservation ? { followerObservation: target.followerObservation } : {}),
   } as const;
   let knownMedian = false;
   for (const metric of PERFORMANCE_METRICS) {
@@ -141,7 +175,7 @@ function qualifyPost(
       canCheckCreator: false,
     };
   }
-  if (knownMedian) return rejected;
+  if (knownMedian) return { ...rejected, gap: "notExceptional" };
   if (followers !== null && followers <= SMALL_CREATOR_FOLLOWER_LIMIT) {
     for (const metric of PERFORMANCE_METRICS) {
       const value = getPerformanceCount(target, metric);
@@ -149,11 +183,15 @@ function qualifyPost(
       if (value === null || value < floor || value < Math.ceil(followers * audienceRatio)) continue;
       return {
         proof: { ...commonProof, metric, value, floor, followers, method: "absolute_threshold" },
-        canCheckCreator: false,
+        canCheckCreator: true,
       };
     }
   }
-  return { proof: null, canCheckCreator: true };
+  return {
+    proof: null,
+    canCheckCreator: true,
+    gap: followers === null && hasAbsoluteScale(target) ? "audienceUnverified" : "comparisonUnavailable",
+  };
 }
 
 function mapTimelinePost(post: NormalizedPost): ObservedPost {
@@ -214,11 +252,16 @@ async function loadIndexedCreatorHistory(
   })));
 }
 
-function failedTimelineUsage(error: unknown, elapsedMs: number): ProviderUsageEvent {
+function failedQualificationUsage(
+  error: unknown,
+  elapsedMs: number,
+  operation: "creator_history" | "audience_lookup" | "author_recheck",
+): ProviderUsageEvent {
   return {
     provider: "xai_grok",
-    endpoint: "/v1/responses#x_search",
-    operation: "xai_performance_creator_history_failed",
+    endpoint: operation === "audience_lookup" ? "/v1/responses#x_user_search"
+      : operation === "author_recheck" ? "/v1/responses#x_thread_fetch" : "/v1/responses#x_search",
+    operation: `xai_performance_${operation}_failed`,
     requestCount: 1,
     recordsReturned: 0,
     latencyMs: elapsedMs,
@@ -228,6 +271,18 @@ function failedTimelineUsage(error: unknown, elapsedMs: number): ProviderUsageEv
   };
 }
 
+async function checkKnownRemovals(db: SupabaseClient, ids: string[]): Promise<Set<string> | null> {
+  const { data, error } = await db.from("posts")
+    .select("external_id, deletion_state, profiles!inner(deletion_state, is_protected)")
+    .in("external_id", ids);
+  if (error) return null;
+  return new Set((data ?? []).flatMap((row) => {
+    const author = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+    return row.deletion_state !== "active" || author?.is_protected || author?.deletion_state !== "active"
+      ? [row.external_id] : [];
+  }));
+}
+
 export async function qualifyExceptionalPerformance(
   sources: readonly RelevanceEvaluatedPost[],
   options: QualificationOptions = {},
@@ -235,11 +290,23 @@ export async function qualifyExceptionalPerformance(
   qualified: QualifiedPerformanceSource[];
   unqualifiedCount: number;
   usage: ProviderUsageEvent[];
+  lookupAuthors: string[];
+  vetoedPostIds: string[];
+  diagnostics: QualificationDiagnostics;
 }> {
-  const unqualified = { qualified: [], unqualifiedCount: sources.length, usage: [] };
+  const diagnostics: QualificationDiagnostics = {
+    metricFloor: 0, audienceUnverified: 0, authorUnverified: 0,
+    comparisonUnavailable: 0, notExceptional: 0, checkUnavailable: 0,
+  };
+  const unqualified = {
+    qualified: [], unqualifiedCount: sources.length, usage: [], lookupAuthors: [], vetoedPostIds: [], diagnostics,
+  };
   const now = options.now ?? Date.now();
   const db = createServiceRoleClient();
-  if (!sources.length || !db) return unqualified;
+  if (!sources.length || !db) {
+    diagnostics.checkUnavailable = sources.length;
+    return unqualified;
+  }
   const authors = [...new Set(sources.map((post) => post.authorUsername.toLowerCase()))];
   let indexed: ObservedPost[];
   try {
@@ -247,6 +314,7 @@ export async function qualifyExceptionalPerformance(
     indexed = await loadIndexedCreatorHistory(db, authors, since);
   } catch {
     // An unread historical baseline cannot support an absolute comparison.
+    diagnostics.checkUnavailable = sources.length;
     return unqualified;
   }
 
@@ -255,22 +323,73 @@ export async function qualifyExceptionalPerformance(
     authorVerification: isQualifiedPerformanceSource(source)
       ? source.performanceQualification.authorVerification
       : undefined,
+    authorCitationUrl: isQualifiedPerformanceSource(source)
+      ? source.performanceQualification.authorCitationUrl
+      : undefined,
+    followerObservation: isQualifiedPerformanceSource(source)
+      ? source.performanceQualification.followerObservation
+      : undefined,
   });
   const evaluations = sources.map((source) =>
     qualifyPost(makeTarget(source), [...indexed, ...sources], now, options.audience)
   );
-  const needsHistory = sources.filter((_, index) => evaluations[index]?.canCheckCreator);
+  const eligibleForLookup = sources.filter((source, index) => evaluations[index]?.canCheckCreator &&
+    !options.excludeLookupAuthors?.has(source.authorUsername.toLowerCase()));
+  const provisionalIds = new Set(sources.filter((_, index) =>
+    evaluations[index]?.proof?.method === "absolute_threshold"
+  ).map((source) => source.externalId));
+  const provisional = eligibleForLookup.find((source) => provisionalIds.has(source.externalId));
+  const needsHistory = eligibleForLookup.filter((source) => !provisionalIds.has(source.externalId));
   const maxLookups = Math.max(0, Math.min(3, options.maxAuthorLookups ?? 2));
-  const lookupAuthors = [...new Set(needsHistory.map((source) => source.authorUsername.toLowerCase()))]
-    .slice(0, maxLookups);
+  const audienceCandidates = needsHistory.filter((source) => source.authorFollowersCount === null &&
+    hasAbsoluteScale(source));
+  const audienceCandidate = audienceCandidates.find((source) => verifyAuthor(makeTarget(source))) ??
+    (maxLookups > 1 ? audienceCandidates[0] : undefined);
+  const profileAuthor = audienceCandidate?.authorUsername.toLowerCase();
+  const profileNeedsTimeline = audienceCandidate && verifyAuthor(makeTarget(audienceCandidate)) === null;
+  const promisingNeutral = needsHistory.filter((source) => hasAbsoluteScale(source) &&
+    !verifyAuthor(makeTarget(source)) &&
+    (source.authorFollowersCount === null || source.authorFollowersCount <= SMALL_CREATOR_FOLLOWER_LIMIT));
+  const timelineSlots = Math.max(0, maxLookups - Number(Boolean(profileAuthor)));
+  const reserveRecheck = promisingNeutral.length > 0 && timelineSlots >= 2;
+  const timelineTargets = provisional ? [provisional, ...needsHistory] : needsHistory;
+  const timelineAuthors = [...new Set([...promisingNeutral, ...timelineTargets]
+    .map((source) => source.authorUsername.toLowerCase()))]
+    .filter((author) => author !== profileAuthor || profileNeedsTimeline)
+    .slice(0, timelineSlots - Number(reserveRecheck));
   const providerUsages: ProviderUsageEvent[] = [];
+  const lookupAuthors = new Set<string>();
+  const observedFollowers = new Map<string, { count: number; observedAt: string }>();
   const freshHistory = new Map<string, { posts: ObservedPost[]; followers: number | null }>();
+  const namedRechecks = new Map<string, string>();
 
-  if (lookupAuthors.length && await assertCollectionAllowed().then(() => true, () => false)) {
+  if (maxLookups && (profileAuthor || timelineAuthors.length) &&
+      await assertCollectionAllowed().then(() => true, () => false)) {
     const provider = getSocialDataProvider("x");
     const timeoutMs = Math.max(1_000, Math.min(options.timeoutMs ?? 12_000, 24_000));
-    const results = await Promise.all(lookupAuthors.map(async (author) => {
-      const targets = needsHistory.filter((source) => source.authorUsername.toLowerCase() === author);
+    const deadline = Date.now() + timeoutMs;
+    const measureAudience = (async () => {
+      if (!profileAuthor) return;
+      lookupAuthors.add(profileAuthor);
+      const started = Date.now();
+      try {
+        const { profile, usage } = await provider.lookupProfileByUsername(profileAuthor, {
+          timeoutMs: Math.min(10_000, timeoutMs),
+          requireNativeEvidence: true,
+        });
+        providerUsages.push({ ...usage, operation: "xai_performance_audience_lookup" });
+        if (profile?.username.toLowerCase() === profileAuthor && !profile.isProtected &&
+            profile.provenance.provider === "xai_grok" &&
+            isObservedCount(profile.followersCount) && Number.isFinite(Date.parse(profile.observedAt))) {
+          observedFollowers.set(profileAuthor, { count: profile.followersCount, observedAt: profile.observedAt });
+        }
+      } catch (error) {
+        providerUsages.push(failedQualificationUsage(error, Date.now() - started, "audience_lookup"));
+      }
+    })();
+    const [, results] = await Promise.all([measureAudience, Promise.all(timelineAuthors.map(async (author) => {
+      lookupAuthors.add(author);
+      const targets = timelineTargets.filter((source) => source.authorUsername.toLowerCase() === author);
       const latestTarget = Math.max(...targets.map((source) => Date.parse(source.publishedAt)));
       const started = Date.now();
       try {
@@ -290,21 +409,17 @@ export async function qualifyExceptionalPerformance(
           usage: { ...timeline.usage, operation: "xai_performance_creator_history" },
         };
       } catch (error) {
-        return { author, posts: [], followers: null, usage: failedTimelineUsage(error, Date.now() - started) };
+        return {
+          author, posts: [], followers: null,
+          usage: failedQualificationUsage(error, Date.now() - started, "creator_history"),
+        };
       }
-    }));
+    }))]);
     providerUsages.push(...results.map((result) => result.usage));
     const ids = [...new Set(results.flatMap((result) => result.posts.map((post) => post.externalId)))];
     if (ids.length > 0) {
-      const { data, error } = await db.from("posts")
-        .select("external_id, deletion_state, profiles!inner(deletion_state, is_protected)")
-        .in("external_id", ids);
-      if (!error) {
-        const removedIds = new Set((data ?? []).flatMap((row) => {
-          const author = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
-          return row.deletion_state !== "active" || author?.is_protected || author?.deletion_state !== "active"
-            ? [row.external_id] : [];
-        }));
+      const removedIds = await checkKnownRemovals(db, ids);
+      if (removedIds) {
         for (const result of results) {
           freshHistory.set(result.author, {
             posts: result.posts.filter((post) => !removedIds.has(post.externalId)),
@@ -313,28 +428,85 @@ export async function qualifyExceptionalPerformance(
         }
       }
     }
+    const recheckTargets = promisingNeutral.filter((source) => {
+      const author = source.authorUsername.toLowerCase();
+      const timeline = freshHistory.get(author);
+      const followers = [source.authorFollowersCount, timeline?.followers, observedFollowers.get(author)?.count]
+        .filter(isObservedCount);
+      const observed = followers.length ? Math.max(...followers) : null;
+      return timeline?.posts.length && !timeline.posts.some((post) => post.externalId === source.externalId) &&
+        observed !== null && observed <= SMALL_CREATOR_FOLLOWER_LIMIT &&
+        PERFORMANCE_METRICS.some((metric) => {
+          const value = getPerformanceCount(source, metric);
+          const { absoluteFloor, audienceRatio } = PERFORMANCE_RULES[metric];
+          return value !== null && value >= Math.max(absoluteFloor, Math.ceil(observed * audienceRatio));
+        });
+    }).slice(0, 6);
+    const batchTime = deadline - Date.now();
+    if (recheckTargets.length > 0 && providerUsages.length < maxLookups && batchTime >= 4_000) {
+      const started = Date.now();
+      try {
+        const batch = await provider.batchLookupPosts(recheckTargets.map((source) => source.externalId), { timeoutMs: batchTime });
+        providerUsages.push({ ...batch.usage, operation: "xai_performance_author_recheck" });
+        const removed = await checkKnownRemovals(db, recheckTargets.map((source) => source.externalId))
+          .catch(() => null);
+        if (removed) {
+          for (const post of batch.posts) {
+            if (removed.has(post.externalId) || post.canonicalUrl !== post.provenance.citationUrl) continue;
+            const target = recheckTargets.find((source) => source.externalId === post.externalId);
+            const named = parsePerformancePostLink(post.provenance.citationUrl);
+            const author = target?.authorUsername.toLowerCase();
+            if (author && named?.id === post.externalId && named.author === author &&
+                post.authorUsername.toLowerCase() === author) {
+              namedRechecks.set(post.externalId, post.canonicalUrl);
+            }
+          }
+        }
+      } catch (error) {
+        providerUsages.push(failedQualificationUsage(error, Date.now() - started, "author_recheck"));
+      }
+    }
   }
 
+  const vetoedPostIds: string[] = [];
   const qualified = sources.flatMap((source, index): QualifiedPerformanceSource[] => {
     const initial = evaluations[index];
-    if (initial?.proof) return [{ ...source, performanceQualification: initial.proof }];
-    const timeline = freshHistory.get(source.authorUsername.toLowerCase());
-    if (!initial?.canCheckCreator || !timeline) return [];
+    const author = source.authorUsername.toLowerCase();
+    const timeline = freshHistory.get(author);
+    const profile = observedFollowers.get(author);
+    if (initial?.proof && (initial.proof.method === "creator_baseline" || (!timeline && !profile))) {
+      return [{ ...source, performanceQualification: initial.proof }];
+    }
+    if (!initial?.canCheckCreator || (!timeline && !profile)) {
+      if (initial?.gap) diagnostics[initial.gap] += 1;
+      return [];
+    }
     const originalTarget = makeTarget(source);
-    const confirmed = timeline.posts.find((post) => post.externalId === source.externalId && verifyAuthor(post));
+    const confirmed = timeline?.posts.find((post) => post.externalId === source.externalId && verifyAuthor(post));
+    const authorCitationUrl = namedRechecks.get(source.externalId) ?? originalTarget.authorCitationUrl;
+    const followers = [source.authorFollowersCount, timeline?.followers, profile?.count].filter(isObservedCount);
+    const authorFollowersCount = followers.length ? Math.max(...followers) : null;
     const target = {
       ...originalTarget,
       // A neutral citation needs the same post from a handle-scoped retrieval.
       authorVerification: verifyAuthor(originalTarget) ??
-        (confirmed ? "handle_scoped_timeline" as const : undefined),
-      authorFollowersCount: isObservedCount(timeline.followers)
-        ? Math.max(source.authorFollowersCount ?? 0, timeline.followers)
-        : source.authorFollowersCount,
+        (confirmed ? "handle_scoped_timeline" as const
+          : authorCitationUrl ? "exact_id_named_citation" as const : undefined),
+      authorCitationUrl,
+      authorFollowersCount,
+      followerObservation: profile && profile.count === authorFollowersCount
+        ? { method: "native_profile_lookup" as const, observedAt: profile.observedAt }
+        : source.authorFollowersCount === authorFollowersCount ? originalTarget.followerObservation : undefined,
     };
     const evaluation = qualifyPost(
-      target, [...timeline.posts, ...indexed, ...sources], options.now ?? Date.now(), options.audience
+      target, [...(timeline?.posts ?? []), ...indexed, ...sources], options.now ?? Date.now(), options.audience
     );
+    if (!evaluation.proof && initial.proof?.method === "absolute_threshold") vetoedPostIds.push(source.externalId);
+    if (evaluation.gap) diagnostics[evaluation.gap] += 1;
     return evaluation.proof ? [{ ...target, performanceQualification: evaluation.proof }] : [];
   });
-  return { qualified, unqualifiedCount: sources.length - qualified.length, usage: providerUsages };
+  return {
+    qualified, unqualifiedCount: sources.length - qualified.length, usage: providerUsages,
+    lookupAuthors: [...lookupAuthors], vetoedPostIds, diagnostics,
+  };
 }

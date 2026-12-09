@@ -58,9 +58,18 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
     const summary = Array.isArray(findings)
       ? findings.find((finding) => finding?.finding === briefing.executive_summary)
       : null;
-    if (!Array.isArray(summary?.sourceUrls)) return [];
+    const opportunities = briefing.structured_findings.contentOpportunities;
+    const spotlight = briefing.briefing_type === "content_opportunities" &&
+      briefing.structured_findings.evidenceMode === "single_example" &&
+      Array.isArray(opportunities) && opportunities.length === 1 &&
+      typeof opportunities[0]?.suggestedHook === "string" &&
+      typeof opportunities[0]?.recommendedFormat === "string" &&
+      opportunities[0]?.supportingSourceUrls?.length === 1
+      ? opportunities[0] : null;
+    const summaryLinks = spotlight?.supportingSourceUrls ?? summary?.sourceUrls;
+    if (!Array.isArray(summaryLinks)) return [];
 
-    const summaryUrls = new Set(summary.sourceUrls.map(xPostLink));
+    const summaryUrls = new Set(summaryLinks.map(xPostLink));
     const sources = briefing.supporting_sources.flatMap((source) => {
       const href = xPostLink(source.canonicalUrl);
       if (!href || !summaryUrls.has(href) || !isPerformanceQualification(source.performanceQualification)) {
@@ -68,7 +77,7 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
       }
       return [{ href, author: source.authorUsername, performance: source.performanceQualification }];
     });
-    return sources.length ? [{ briefing, sources }] : [];
+    return sources.length ? [{ briefing, sources, spotlight }] : [];
   }).slice(0, 3);
 
   return (
@@ -82,15 +91,16 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
       </div>
       {featured.length ? (
         <div className="research-briefing-list">
-          {featured.map(({ briefing, sources }) => (
+          {featured.map(({ briefing, sources, spotlight }) => (
               <details key={briefing.id} className="research-briefing">
                 <summary>
-                  <span className="research-briefing-type">{briefingLabels[briefing.briefing_type]}</span>
+                  <span className="research-briefing-type">{spotlight ? "Content spotlight" : briefingLabels[briefing.briefing_type]}</span>
                   <span className="research-briefing-title">{briefing.title}</span>
                   <span className="research-briefing-more"><ArrowDown size={16} aria-hidden="true" /></span>
                 </summary>
                 <div className="research-briefing-body">
-                  <p>{briefing.executive_summary}</p>
+                  {!spotlight && <p>{briefing.executive_summary}</p>}
+                  {spotlight && <p><strong>{spotlight.recommendedFormat}</strong> · {spotlight.suggestedHook}</p>}
                   {briefing.confidence_note && <p className="research-muted">{briefing.confidence_note}</p>}
                   <PerformanceEvidenceList sources={sources} />
                 </div>

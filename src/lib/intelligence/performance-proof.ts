@@ -58,8 +58,17 @@ export function isPerformanceQualification(value: unknown): value is Performance
       typeof proof.observedAt !== "string" || !Number.isFinite(Date.parse(proof.observedAt)) ||
       typeof proof.authorUsername !== "string" || !/^[a-z0-9_]{1,15}$/i.test(proof.authorUsername) ||
       typeof proof.postId !== "string" || !/^[1-9]\d{4,18}$/.test(proof.postId) ||
-      (proof.authorVerification !== "named_citation" && proof.authorVerification !== "handle_scoped_timeline") ||
+      (proof.authorVerification !== "named_citation" && proof.authorVerification !== "handle_scoped_timeline" &&
+        proof.authorVerification !== "exact_id_named_citation") ||
       (proof.followers !== null && !isObservedCount(proof.followers))) return false;
+  if (proof.authorVerification === "exact_id_named_citation") {
+    const named = parsePerformancePostLink(proof.authorCitationUrl);
+    if (named?.id !== proof.postId || named.author !== proof.authorUsername.toLowerCase()) return false;
+  }
+  if (proof.followerObservation && (proof.followerObservation.method !== "native_profile_lookup" ||
+      typeof proof.followerObservation.observedAt !== "string" ||
+      !Number.isFinite(Date.parse(proof.followerObservation.observedAt)) ||
+      !isObservedCount(proof.followers))) return false;
 
   const rule = PERFORMANCE_RULES[proof.metric];
   if (proof.method === "absolute_threshold") {
@@ -103,7 +112,7 @@ export function isPerformanceProofForPost(
   const link = parsePerformancePostLink(input.canonicalUrl);
   return link?.id === proof.postId && (
     link.author === input.authorUsername.toLowerCase() ||
-    (link.author === null && proof.authorVerification === "handle_scoped_timeline")
+    (link.author === null && proof.authorVerification !== "named_citation")
   );
 }
 

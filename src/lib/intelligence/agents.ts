@@ -27,10 +27,11 @@ interface BriefingRuntimeState {
   performanceVersion?: number;
 }
 
-const BRIEFING_RUNTIME_KEY = "briefing_runtime_state_performance_v1";
+const BRIEFING_RUNTIME_KEY = "briefing_runtime_state_performance_v2";
 const BRIEFING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MINIMUM_BRIEFING_AUTHORS = 3;
 const FIRST_ATTEMPT_INTERVAL_MS = 4 * 60_000;
+const SPOTLIGHT_CONFIDENCE_NOTE = "One X post met the performance standard. This is an idea to test based on that example.";
 
 const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
   {
@@ -43,7 +44,7 @@ const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
     briefingType: "content_opportunities",
     topicSlug: "seo",
     prompt:
-      "What should I create about SEO today? Find a recurring SEO or AI search problem from recent posts earning an unusually strong response on X. Cite at least two independent authors in the finding and suggest a specific topic a marketer could publish about.",
+      "What should I create about SEO today? Look for SEO or AI search problems in recent posts earning an unusually strong response on X. Cite two independent authors for a recurring claim. If only one example qualifies, suggest one idea inspired by that example.",
   },
   {
     briefingType: "controversial_discussions",
@@ -74,6 +75,25 @@ function validFindingCitations<T extends { sourceUrls: string[] }>(
   return (findings ?? []).filter((finding) =>
     finding.sourceUrls.length > 0 && finding.sourceUrls.every((url) => sourceUrls.has(url))
   );
+}
+
+function contentSpotlight(ideas: unknown, sourceUrl: string) {
+  if (!Array.isArray(ideas)) return null;
+  for (const idea of ideas) {
+    if (typeof idea?.proposedTopic !== "string" || !idea.proposedTopic.trim() ||
+        typeof idea.suggestedHook !== "string" || !idea.suggestedHook.trim() ||
+        typeof idea.recommendedFormat !== "string" || !idea.recommendedFormat.trim() ||
+        !Array.isArray(idea.supportingSourceUrls) || idea.supportingSourceUrls.length !== 1 ||
+        idea.supportingSourceUrls[0] !== sourceUrl) continue;
+
+    return {
+      proposedTopic: idea.proposedTopic.trim(),
+      suggestedHook: idea.suggestedHook.trim(),
+      recommendedFormat: idea.recommendedFormat.trim(),
+      supportingSourceUrls: [sourceUrl],
+    };
+  }
+  return null;
 }
 
 interface BriefingEvidenceLinks {
@@ -130,16 +150,20 @@ export async function runSingleIntelligenceAgentMission(
     [source.canonicalUrl, source.authorUsername.toLowerCase()]
   ));
   const authors = new Set(authorByUrl.values());
-  const convergentFinding = findings.find((finding) =>
-    isConvergentFinding(finding, authorByUrl)
-  );
+  const convergentFinding = authors.size >= MINIMUM_BRIEFING_AUTHORS
+    ? findings.find((finding) => isConvergentFinding(finding, authorByUrl))
+    : undefined;
+  const spotlightSource = qualified.length === 1 ? qualified[0] : undefined;
+  const spotlight = mission.briefingType === "content_opportunities" && spotlightSource
+    ? contentSpotlight(result.report.contentOpportunities, spotlightSource.canonicalUrl)
+    : null;
   const summary = {
     briefingType: mission.briefingType,
     verifiedSources: qualified.length,
     discoveredCreators: result.discoveredCreators.length,
     costUsd: result.xaiCostUsd,
   };
-  if (result.report.evidenceStatus !== "grounded" || authors.size < MINIMUM_BRIEFING_AUTHORS || !convergentFinding) {
+  if (result.report.evidenceStatus !== "grounded" || (!convergentFinding && !spotlight)) {
     return { ...summary, briefingId: null, skipReason: "insufficient_evidence" };
   }
 
@@ -172,31 +196,36 @@ export async function runSingleIntelligenceAgentMission(
       briefing_type: mission.briefingType,
       user_id: null,
       topic_slug: mission.topicSlug,
-      title: result.report.headline,
-      executive_summary: convergentFinding.finding,
+      title: spotlight?.proposedTopic ?? result.report.headline,
+      executive_summary: spotlight?.proposedTopic ?? convergentFinding?.finding,
       structured_findings: {
         evidenceStatus: result.report.evidenceStatus,
         evidenceNote: result.report.evidenceNote,
         performanceVersion: PERFORMANCE_QUALIFICATION_VERSION,
-        keyDiscoveries: findings,
-        emergingTopics: validFindingCitations(result.report.emergingTopics, sourceUrls),
-        recurringNarratives: validFindingCitations(result.report.recurringNarratives, sourceUrls),
-        winningHooks: validFindingCitations(result.report.winningHooks, sourceUrls),
-        controversialOpinions: validFindingCitations(result.report.controversialOpinions, sourceUrls),
-        audienceFrustrations: validFindingCitations(result.report.audienceFrustrations, sourceUrls),
-        contentOpportunities: (result.report.contentOpportunities ?? []).filter((opportunity) =>
-          opportunity.supportingSourceUrls.length > 0 &&
-          opportunity.supportingSourceUrls.every((url) => sourceUrls.has(url))
-        ),
-        notableCreators: (result.report.notableCreators ?? []).filter((creator) =>
-          authors.has(creator.username.toLowerCase())
-        ),
-        followUpSuggestions: result.report.followUpSuggestions,
+        ...(spotlight ? {
+          evidenceMode: "single_example",
+          contentOpportunities: [spotlight],
+        } : {
+          keyDiscoveries: findings,
+          emergingTopics: validFindingCitations(result.report.emergingTopics, sourceUrls),
+          recurringNarratives: validFindingCitations(result.report.recurringNarratives, sourceUrls),
+          winningHooks: validFindingCitations(result.report.winningHooks, sourceUrls),
+          controversialOpinions: validFindingCitations(result.report.controversialOpinions, sourceUrls),
+          audienceFrustrations: validFindingCitations(result.report.audienceFrustrations, sourceUrls),
+          contentOpportunities: (result.report.contentOpportunities ?? []).filter((opportunity) =>
+            opportunity.supportingSourceUrls.length > 0 &&
+            opportunity.supportingSourceUrls.every((url) => sourceUrls.has(url))
+          ),
+          notableCreators: (result.report.notableCreators ?? []).filter((creator) =>
+            authors.has(creator.username.toLowerCase())
+          ),
+          followUpSuggestions: result.report.followUpSuggestions,
+        }),
         rejectedIrrelevantCount: result.rejectedIrrelevantCount,
         refinedSearchPerformed: result.refinedSearchPerformed,
       },
       supporting_sources: supportingSources,
-      confidence_note: result.report.factVsAiNotice,
+      confidence_note: spotlight ? SPOTLIGHT_CONFIDENCE_NOTE : result.report.factVsAiNotice,
       model_used: result.modelUsed,
       xai_cost_usd: result.xaiCostUsd,
       is_active: true,
@@ -209,14 +238,16 @@ export async function runSingleIntelligenceAgentMission(
     throw new Error("Could not publish the completed intelligence briefing.");
   }
 
-  // Readers select the newest active result even if this cleanup fails.
-  const { error: retireError } = await db
+  // A single example only retires earlier spotlights. An eligible multi-author brief takes precedence.
+  const retire = db
     .from("intelligence_briefings")
     .update({ is_active: false })
     .eq("briefing_type", mission.briefingType)
     .is("user_id", null)
     .eq("is_active", true)
     .lt("generated_at", generatedAt);
+  if (spotlight) retire.eq("structured_findings->>evidenceMode", "single_example");
+  const { error: retireError } = await retire;
   if (retireError) {
     console.error("Could not retire an older intelligence briefing.", retireError.message);
   }
@@ -404,7 +435,9 @@ async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | nu
     .limit(24);
   if (error) throw new Error("Could not read current intelligence briefings.");
 
-  const linksById = new Map<string, BriefingEvidenceLinks>();
+  const linksById = new Map<string, BriefingEvidenceLinks & {
+    spotlight: ReturnType<typeof contentSpotlight>;
+  }>();
   for (const row of data ?? []) {
     const sources = Array.isArray(row.supporting_sources) ? row.supporting_sources : [];
     const authorByUrl = new Map<string, string>();
@@ -429,16 +462,39 @@ async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | nu
       finding && typeof finding === "object" && "finding" in finding &&
       finding.finding === row.executive_summary && isConvergentFinding(finding, authorByUrl)
     );
-    if (authorByUrl.size === sources.length && authors.size >= MINIMUM_BRIEFING_AUTHORS && citedSummary) {
-      linksById.set(row.id, { sources: [...authorByUrl.keys()], comparators });
+    const sourceUrls = [...authorByUrl.keys()];
+    const spotlight = row.structured_findings?.evidenceMode === "single_example";
+    const spotlightSource = sourceUrls.length === 1 ? sourceUrls[0] : undefined;
+    const idea = spotlight && row.briefing_type === "content_opportunities" && spotlightSource &&
+      Array.isArray(row.structured_findings?.contentOpportunities) &&
+      row.structured_findings.contentOpportunities.length === 1
+      ? contentSpotlight(row.structured_findings.contentOpportunities, spotlightSource)
+      : null;
+    const supportsSummary = spotlight
+      ? idea !== null && idea.proposedTopic === row.executive_summary && idea.proposedTopic === row.title
+      : authors.size >= MINIMUM_BRIEFING_AUTHORS && citedSummary;
+    if (authorByUrl.size === sources.length && supportsSummary) {
+      linksById.set(row.id, { sources: sourceUrls, comparators, spotlight: idea });
     }
   }
 
   const links = [...linksById.values()].flatMap((item) => [...item.sources, ...item.comparators]);
   const indexedStates = await getSourceIndexStates(db, links);
-  return (data ?? []).filter((row) => {
+  return (data ?? []).flatMap((row) => {
     const evidence = linksById.get(row.id);
-    return evidence && evidenceIsAvailable(evidence, indexedStates);
+    if (!evidence || !evidenceIsAvailable(evidence, indexedStates)) return [];
+    if (!evidence.spotlight) return [row];
+
+    return [{
+      ...row,
+      structured_findings: {
+        evidenceMode: "single_example",
+        evidenceStatus: "grounded",
+        performanceVersion: PERFORMANCE_QUALIFICATION_VERSION,
+        contentOpportunities: [evidence.spotlight],
+      },
+      confidence_note: SPOTLIGHT_CONFIDENCE_NOTE,
+    }];
   });
 }
 
@@ -455,7 +511,11 @@ export async function getActiveHomepageBriefings(
   const latestByType = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = `${row.user_id ?? "public"}:${row.briefing_type}`;
-    if (!latestByType.has(key)) latestByType.set(key, row);
+    const current = latestByType.get(key);
+    if (!current || (
+      current.structured_findings?.evidenceMode === "single_example" &&
+      row.structured_findings?.evidenceMode !== "single_example"
+    )) latestByType.set(key, row);
   }
   return [...latestByType.values()].slice(0, 6).map((r) => {
     const findings = { ...(r.structured_findings as Record<string, unknown> | null) };

@@ -90,8 +90,10 @@ interface PerformanceObservationProof {
   observedAt: string;
   floor: number;
   authorUsername: string;
-  authorVerification: "named_citation" | "handle_scoped_timeline";
+  authorVerification: "named_citation" | "handle_scoped_timeline" | "exact_id_named_citation";
+  authorCitationUrl?: string;
   postId: string;
+  followerObservation?: { method: "native_profile_lookup"; observedAt: string };
 }
 
 export type PerformanceQualification = PerformanceObservationProof & (

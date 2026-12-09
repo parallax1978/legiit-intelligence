@@ -15,6 +15,7 @@ import {
   type SocialDataProvider,
 } from "@/lib/providers/types";
 import { computeCostBreakdown } from "@/lib/intelligence/model-router";
+import { PERFORMANCE_RULES, SMALL_CREATOR_FOLLOWER_LIMIT } from "@/lib/intelligence/performance-proof";
 
 export const XAI_API_BASE_URL = "https://api.x.ai/v1";
 export const DEFAULT_XAI_SEARCH_MODEL = "grok-4.20-0309-non-reasoning";
@@ -184,6 +185,19 @@ function parseXPostReference(value: unknown): XPostReference | null {
   };
 }
 
+function extractCitationValues(body: XaiResponsesBody): unknown[] {
+  const citations: unknown[] = (body.citations ?? [])
+    .map((citation) => typeof citation === "string" ? citation : citation?.url);
+  for (const item of body.output ?? []) {
+    for (const part of item.content ?? []) {
+      for (const annotation of part.annotations ?? []) {
+        if (annotation.type === "url_citation") citations.push(annotation.url);
+      }
+    }
+  }
+  return citations;
+}
+
 function extractPostCitations(body: XaiResponsesBody): Map<string, XPostReference[]> {
   const references = new Map<string, XPostReference[]>();
   function addCitation(value: unknown) {
@@ -194,16 +208,7 @@ function extractPostCitations(body: XaiResponsesBody): Map<string, XPostReferenc
     references.set(reference.externalId, existing);
   }
 
-  for (const c of body.citations ?? []) {
-    addCitation(typeof c === "string" ? c : c?.url);
-  }
-  for (const item of body.output ?? []) {
-    for (const part of item.content ?? []) {
-      for (const ann of part.annotations ?? []) {
-        if (ann.type === "url_citation") addCitation(ann.url);
-      }
-    }
-  }
+  for (const citation of extractCitationValues(body)) addCitation(citation);
   return references;
 }
 
@@ -661,8 +666,8 @@ export class XaiGrokProvider implements SocialDataProvider {
     );
     const endAt = options.endTime ? Date.parse(options.endTime) : NaN;
     const performanceFocus = options.performanceGoal
-      ? `\nSearch for posts that actually performed unusually well, using directly observed view or interaction counts. A post merely discussing virality or a useful tactic does not meet this instruction.${options.performanceGoal === "smaller_creators"
-        ? " Prioritize independent, niche or smaller creators. Record exact observed follower counts when the tool provides them. Do not infer audience size."
+      ? `\nTarget posts with observed public performance, using engagement filters in the native keyword search when available. Seek at least ${PERFORMANCE_RULES.views.absoluteFloor} views, ${PERFORMANCE_RULES.likes.absoluteFloor} likes, or ${PERFORMANCE_RULES.reposts.absoluteFloor} reposts, then consider lower totals only if they still meet the discovery floor of ${PERFORMANCE_RULES.views.relativeFloor} views, ${PERFORMANCE_RULES.likes.relativeFloor} likes, or ${PERFORMANCE_RULES.reposts.relativeFloor} reposts. Omit posts with known views below ${PERFORMANCE_RULES.views.relativeFloor} or with no observed qualifying count. Use the topic itself as the search subject. Copy the observed creator follower count if the tool shows it.${options.performanceGoal === "smaller_creators"
+        ? ` Prioritize independent creators with observed follower counts at or below ${SMALL_CREATOR_FOLLOWER_LIMIT} and strong post performance relative to their audience. Return strong candidates with unknown audience size so it can be checked separately.`
         : " Seek a range of creator sizes and include smaller accounts with strong results."}`
       : "";
 
@@ -681,7 +686,9 @@ STRICT DATA INTEGRITY RULES:
 - Keep each post "text" verbatim up to the first 380 characters (if a post is a long thread or X article, copy the first 380 characters verbatim rather than streaming thousands of words) and keep "author_bio" under 100 characters (or null).
 - NEVER invent posts, IDs, handles, bios, or numbers.
 - Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.${performanceFocus}`,
-      prompt: `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,
+      prompt: options.performanceGoal
+        ? `Find up to ${maxResults} recent English X posts with strong observed performance on this topic: ${cleanQuery}`
+        : `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,
     });
 
     const normalized = this.normalizeFromGrokOutput(
@@ -713,11 +720,15 @@ STRICT DATA INTEGRITY RULES:
     };
   }
 
-  async lookupProfileByUsername(username: string): Promise<ProviderProfileLookupResult> {
+  async lookupProfileByUsername(
+    username: string,
+    options?: { timeoutMs?: number; requireNativeEvidence?: boolean },
+  ): Promise<ProviderProfileLookupResult> {
     const clean = sanitizeUsername(username);
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_lookup_profile",
       maxTurns: 1,
+      timeoutMs: options?.timeoutMs,
       jsonSchema: { name: "x_profile_payload", schema: XAI_PROFILE_JSON_SCHEMA },
       instructions: `You MUST invoke x_user_search via the x_search tool to fetch live public X profile data for @${clean}.
 STRICT DATA INTEGRITY RULES:
@@ -752,8 +763,17 @@ STRICT DATA INTEGRITY RULES:
       sanitizeUsername(typeof parsed.username === "string" ? parsed.username : clean) || clean;
     const handleMatches = resolvedUsername.toLowerCase() === clean.toLowerCase();
 
+    const citedProfile = options?.requireNativeEvidence && extractCitationValues(body).some((value) => {
+      const profile = typeof value === "string"
+        ? /^https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/([a-z0-9_]{1,15})\/?(?:[?#]|$)/i.exec(value)
+        : null;
+      return profile?.[1]?.toLowerCase() === clean.toLowerCase();
+    });
+    const nativeEvidence = ((toolDetails?.x_users_fetched ?? 0) > 0 || citedProfile) && parsed.found === true &&
+      typeof parsed.username === "string" && /^@?[a-z0-9_]{1,15}$/i.test(parsed.username.trim()) &&
+      parsed.protected === false;
     const profile: NormalizedProfile | null =
-      found && handleMatches
+      found && handleMatches && (!options?.requireNativeEvidence || nativeEvidence)
         ? {
             platformSlug: "x",
             externalId: `handle:${clean.toLowerCase()}`,
@@ -925,6 +945,7 @@ STRICT DATA INTEGRITY RULES:
     const endAt = Number.isFinite(requestedEnd) ? requestedEnd : undefined;
     const anchorIds = [...new Set((options.anchorPostIds ?? [])
       .map(parseStatusId).filter((id): id is string => id !== null))].slice(0, 6);
+    const toolEndAt = endAt === undefined ? undefined : endAt + (anchorIds.length ? DAY_MS : 0);
     const historyRequest = anchorIds.length
       ? `Find these candidate status IDs in @${cleanHandle}'s handle-scoped results: ${anchorIds.join(", ")}. Include every candidate the tool returned as part of this handle's timeline. Then include recent prior posts of the same format and type for comparison. Choose prior posts by proximity in time, independent of result metrics.`
       : `Retrieve up to ${maxResults} recent public English posts by @${cleanHandle}`;
@@ -937,10 +958,12 @@ STRICT DATA INTEGRITY RULES:
       xSearchConfig: {
         allowed_x_handles: [cleanHandle],
         from_date: new Date(startAt).toISOString().slice(0, 10),
-        to_date: !anchorIds.length && endAt !== undefined ? new Date(endAt).toISOString().slice(0, 10) : undefined,
+        to_date: toolEndAt !== undefined && (!anchorIds.length || toolEndAt <= Date.now())
+          ? new Date(toolEndAt).toISOString().slice(0, 10) : undefined,
       },
       instructions: `Use x_search to fetch up to ${maxResults} recent public ENGLISH posts authored by @${cleanHandle}.
 STRICT DATA INTEGRITY RULES:
+- Use a handle-scoped keyword or semantic call. Do not use x_thread_fetch for this timeline lookup.
 - ONLY include real posts returned by x_search right now with verbatim text, real numeric status IDs, and exact observed metrics.
 - Return null for any unobserved metric (never guess or fabricate numbers).`,
       prompt: historyRequest,

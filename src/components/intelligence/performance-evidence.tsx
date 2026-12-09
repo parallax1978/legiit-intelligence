@@ -38,7 +38,7 @@ export function PerformanceEvidenceList({ sources }: { sources: PerformanceSourc
             <p>
               <strong>{counts.format(value)} {metric}</strong>
               {followers !== null && followers !== undefined && <> · {counts.format(followers)} followers</>}
-              {Number.isFinite(date.getTime()) && <> · Grok snapshot {observedDates.format(date)}</>}
+              {Number.isFinite(date.getTime()) && <> · Checked {observedDates.format(date)}</>}
             </p>
             {!comparator && followers !== null && followers > 0 && (
               <p className="research-muted">

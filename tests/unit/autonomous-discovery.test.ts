@@ -177,6 +177,101 @@ describe("autonomous discovery guardrails", () => {
     expect(update).not.toHaveBeenCalled();
   });
 
+  it("publishes and reads one cited content spotlight without carrying broader claims", async () => {
+    const source = briefingSources()[0]!;
+    const idea = {
+      proposedTopic: "Show one SEO experiment",
+      suggestedHook: "Here’s a ranking experiment you can repeat.",
+      recommendedFormat: "Annotated walkthrough",
+      supportingSourceUrls: [source.canonicalUrl],
+    };
+    mocks.research.mockResolvedValue({
+      verifiedSources: [source],
+      discoveredCreators: [],
+      report: {
+        evidenceStatus: "grounded",
+        headline: "A trend the evidence cannot establish",
+        keyDiscoveries: [{ finding: "Unsupported recurring pattern", sourceUrls: [source.canonicalUrl] }],
+        contentOpportunities: [idea],
+      },
+    });
+    const insert = vi.fn((_row: Record<string, unknown>) => ({
+      select: () => ({ maybeSingle: async () => ({ data: { id: "spotlight" } }) }),
+    }));
+    const retire = {
+      eq: vi.fn().mockReturnThis(),
+      is: vi.fn().mockReturnThis(),
+      lt: vi.fn().mockReturnThis(),
+    };
+    mocks.database.mockReturnValue({
+      from: (table: string) => table === "posts"
+        ? activePostsQuery([source])
+        : { insert, update: () => retire },
+    });
+
+    await expect(runSingleIntelligenceAgentMission(mission)).resolves.toMatchObject({ briefingId: "spotlight" });
+    expect(retire.eq).toHaveBeenCalledWith("structured_findings->>evidenceMode", "single_example");
+    const saved = insert.mock.calls[0]![0];
+    expect(saved).toMatchObject({
+      executive_summary: idea.proposedTopic,
+      title: idea.proposedTopic,
+      structured_findings: { evidenceMode: "single_example", contentOpportunities: [idea] },
+      supporting_sources: [{ canonicalUrl: source.canonicalUrl, performanceQualification: source.performanceQualification }],
+    });
+    expect(saved.structured_findings).not.toHaveProperty("keyDiscoveries");
+
+    const details = saved.structured_findings as Record<string, unknown>;
+    let rows = [{ ...saved, id: "spotlight" }];
+    const read = {
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      gte: vi.fn().mockReturnThis(),
+      or: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn(async () => ({ data: rows })),
+    };
+    mocks.database.mockReturnValue({
+      from: (table: string) => table === "posts" ? activePostsQuery([source]) : read,
+    });
+
+    await expect(getActiveHomepageBriefings()).resolves.toMatchObject([{ id: "spotlight" }]);
+    rows = [{ ...saved, id: "legacy", structured_findings: { ...details, evidenceMode: null } }];
+    await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
+    rows = [{ ...saved, id: "forged-trend", briefing_type: "trending_now" }];
+    await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
+    rows = [{
+      ...saved,
+      id: "bad-citation",
+      structured_findings: {
+        ...details,
+        contentOpportunities: [{ ...idea, supportingSourceUrls: ["https://x.com/other/status/50123"] }],
+      },
+    }];
+    await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
+  });
+
+  it.each(["trending_now", "controversial_discussions"] as const)(
+    "does not publish a %s briefing from one example", async (briefingType) => {
+      const source = briefingSources()[0]!;
+      const from = vi.fn();
+      mocks.database.mockReturnValue({ from });
+      mocks.research.mockResolvedValue({
+        verifiedSources: [source],
+        discoveredCreators: [],
+        report: {
+          evidenceStatus: "grounded",
+          keyDiscoveries: [{ finding: "Broad claim", sourceUrls: [source.canonicalUrl] }],
+        },
+      });
+
+      await expect(runSingleIntelligenceAgentMission({ ...mission, briefingType })).resolves.toMatchObject({
+        briefingId: null,
+        skipReason: "insufficient_evidence",
+      });
+      expect(from).not.toHaveBeenCalled();
+    },
+  );
+
   it("prioritizes a missing publishable briefing even when a legacy briefing is fresh", async () => {
     vi.setSystemTime(new Date("2026-12-09T15:00:00.000Z"));
     const legacy = {
@@ -201,7 +296,7 @@ describe("autonomous discovery guardrails", () => {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
       upsert: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn(async () => ({ data: { key: "briefing_runtime_state_performance_v1" } })),
+      maybeSingle: vi.fn(async () => ({ data: { key: "briefing_runtime_state_performance_v2" } })),
     };
     const from = vi.fn((table: string) => {
       if (table === "intelligence_briefings") return briefings;

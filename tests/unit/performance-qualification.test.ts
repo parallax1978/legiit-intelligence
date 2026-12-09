@@ -6,10 +6,14 @@ import {
 } from "@/lib/intelligence/performance-proof";
 import type { RelevanceEvaluatedPost } from "@/lib/intelligence/types";
 
-const { from, getUserTimeline } = vi.hoisted(() => ({ from: vi.fn(), getUserTimeline: vi.fn() }));
+const { from, getUserTimeline, lookupProfileByUsername, batchLookupPosts } = vi.hoisted(() => ({
+  from: vi.fn(), getUserTimeline: vi.fn(), lookupProfileByUsername: vi.fn(), batchLookupPosts: vi.fn(),
+}));
 vi.mock("@/lib/supabase/server", () => ({ createServiceRoleClient: () => ({ from }) }));
 vi.mock("@/lib/ingestion/pipeline", () => ({ assertCollectionAllowed: async () => undefined }));
-vi.mock("@/lib/providers/registry", () => ({ getSocialDataProvider: () => ({ getUserTimeline }) }));
+vi.mock("@/lib/providers/registry", () => ({
+  getSocialDataProvider: () => ({ getUserTimeline, lookupProfileByUsername, batchLookupPosts }),
+}));
 
 const now = Date.parse("2026-12-09T12:00:00Z");
 const hour = 3_600_000;
@@ -99,7 +103,10 @@ describe("Exceptional performance qualification", () => {
       target({ metricsObservedAt: undefined }),
     ];
     const result = await qualifyExceptionalPerformance(sources, { now });
-    expect(result).toEqual({ qualified: [], unqualifiedCount: sources.length, usage: [] });
+    expect(result).toMatchObject({
+      qualified: [], unqualifiedCount: sources.length, usage: [],
+      diagnostics: { metricFloor: sources.length },
+    });
     expect(getUserTimeline).not.toHaveBeenCalled();
   });
 
@@ -140,6 +147,44 @@ describe("Exceptional performance qualification", () => {
     const result = await qualifyExceptionalPerformance([target()], { now });
     expect(result.qualified).toEqual([]);
     expect(getUserTimeline).not.toHaveBeenCalled();
+  });
+
+  it("rechecks absolute results when budget permits and vetoes a routine live median", async () => {
+    const source = target();
+    const indexOnly = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 0 });
+    expect(indexOnly.qualified[0]?.performanceQualification.method).toBe("absolute_threshold");
+    const timelineForViews = (values: number[]) => ({
+      posts: values.map((views, index) => {
+        const post = indexedPost(index + 1, views);
+        return {
+          externalId: post.external_id,
+          authorUsername: "example",
+          canonicalUrl: post.canonical_url,
+          provenance: { citationUrl: post.canonical_url },
+          publishedAt: post.published_at,
+          contentFormat: "text",
+          postType: "original",
+          metrics: { observedAt: post.latest_metrics_observed_at, impressions: views },
+        };
+      }),
+      usage: { requestCount: 1, estimatedCostUsd: 0.01 },
+    });
+    getUserTimeline.mockResolvedValueOnce(timelineForViews([9_000, 11_000]));
+    const thinHistory = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 1 });
+    expect(thinHistory.qualified[0]?.performanceQualification.method).toBe("absolute_threshold");
+    expect(thinHistory.vetoedPostIds).toEqual([]);
+
+    getUserTimeline.mockResolvedValueOnce(timelineForViews([9_000, 10_000, 11_000]));
+    const routine = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 1 });
+    expect(routine.qualified).toEqual([]);
+    expect(routine.vetoedPostIds).toEqual([source.externalId]);
+
+    getUserTimeline.mockResolvedValueOnce(timelineForViews([1_000, 2_000, 3_000]));
+    const outlier = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 1 });
+    expect(outlier.qualified[0]?.performanceQualification).toMatchObject({
+      method: "creator_baseline",
+      comparator: { median: 2_000, multiple: 6 },
+    });
   });
 
   it("uses strong observed likes when views are unknown and enforces the smaller-creator audience", async () => {
@@ -189,6 +234,64 @@ describe("Exceptional performance qualification", () => {
     }));
     expect(result.qualified[0]?.canonicalUrl).toBe(url);
     expect(result.qualified[0]?.performanceQualification.authorVerification).toBe("handle_scoped_timeline");
+    expect(isQualifiedPerformanceSource(result.qualified[0]!)).toBe(true);
+  });
+
+  it("reuses one creator request slot for a high-response named post whose audience is unknown", async () => {
+    lookupProfileByUsername.mockResolvedValue({
+      usage: { requestCount: 1, estimatedCostUsd: 0.01 },
+      profile: {
+        username: "example", followersCount: 1_000, observedAt: ago(0),
+        isProtected: false, provenance: { provider: "xai_grok" },
+      },
+    });
+    const result = await qualifyExceptionalPerformance([
+      target({ authorFollowersCount: null }),
+    ], { now, maxAuthorLookups: 1, timeoutMs: 6_000 });
+
+    expect(lookupProfileByUsername).toHaveBeenCalledWith(
+      "example", { requireNativeEvidence: true, timeoutMs: 6_000 }
+    );
+    expect(getUserTimeline).not.toHaveBeenCalled();
+    expect(result.lookupAuthors).toEqual(["example"]);
+    expect(result.qualified[0]?.performanceQualification).toMatchObject({
+      followers: 1_000,
+      followerObservation: { method: "native_profile_lookup", observedAt: ago(0) },
+    });
+  });
+
+  it("requires a named exact-ID citation on the fallback recheck after a useful timeline omitted the target", async () => {
+    const url = "https://x.com/i/status/2000000000000000000";
+    const source = target({ canonicalUrl: url, citationUrl: url });
+    const otherPost = indexedPost(1, 100);
+    getUserTimeline.mockResolvedValue({
+      profile: { username: "example", followersCount: 1_000 },
+      posts: [{
+        externalId: otherPost.external_id, authorUsername: "example",
+        canonicalUrl: otherPost.canonical_url, provenance: { citationUrl: otherPost.canonical_url },
+        publishedAt: otherPost.published_at, contentFormat: "text", postType: "original",
+        metrics: { observedAt: otherPost.latest_metrics_observed_at, impressions: 100 },
+      }],
+      usage: { requestCount: 1, estimatedCostUsd: 0.01 },
+    });
+    const namedUrl = `https://x.com/example/status/${source.externalId}`;
+    batchLookupPosts.mockResolvedValue({
+      posts: [{
+        externalId: source.externalId, authorUsername: "example",
+        canonicalUrl: namedUrl, provenance: { citationUrl: namedUrl },
+      }],
+      usage: { requestCount: 1, estimatedCostUsd: 0.01 },
+    });
+    const result = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 2 });
+
+    expect(batchLookupPosts).toHaveBeenCalledWith([source.externalId], expect.objectContaining({
+      timeoutMs: expect.any(Number),
+    }));
+    expect(result.usage).toHaveLength(2);
+    expect(result.qualified[0]?.canonicalUrl).toBe(url);
+    expect(result.qualified[0]?.performanceQualification).toMatchObject({
+      authorVerification: "exact_id_named_citation", authorCitationUrl: namedUrl,
+    });
     expect(isQualifiedPerformanceSource(result.qualified[0]!)).toBe(true);
   });
 });

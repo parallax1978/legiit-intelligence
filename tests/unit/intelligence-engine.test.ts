@@ -1,9 +1,30 @@
 import { describe, expect, it } from "vitest";
 import { callGrokStructuredJson, sanitizeUntrustedBlock } from "@/lib/intelligence/grok-json";
-import { buildFallbackResearchPlan, resolveReportSourceReferences, sanitizeXSearchQuery } from "@/lib/intelligence/engine";
+import {
+  buildFallbackResearchPlan,
+  explicitlyRequestsSmallerCreators,
+  researchExpansionWindowHours,
+  resolveReportSourceReferences,
+  sanitizeXSearchQuery,
+} from "@/lib/intelligence/engine";
 import { z } from "zod";
 
 describe("Autonomous Intelligence Engine Helpers & Safeguards", () => {
+  it("limits author size only for explicit source requests", () => {
+    expect(explicitlyRequestsSmallerCreators("Find standout posts about indie SaaS")).toBe(false);
+    expect(explicitlyRequestsSmallerCreators("What can smaller creators learn from excellent posts?")).toBe(false);
+    expect(explicitlyRequestsSmallerCreators("Find examples from smaller independent creators")).toBe(true);
+    expect(explicitlyRequestsSmallerCreators("Study posts by accounts under 25k followers")).toBe(true);
+  });
+
+  it("expands examples to two weeks only when no source period was requested", () => {
+    expect(researchExpansionWindowHours("Find standout posts about marathon training on X.", true)).toBe(336);
+    expect(researchExpansionWindowHours("What should I create about SEO today? Use recent X posts.", true)).toBe(336);
+    expect(researchExpansionWindowHours("Find posts from the past 7 days", true)).toBe(168);
+    expect(researchExpansionWindowHours("Find standout posts about indie SaaS this week", true)).toBe(168);
+    expect(researchExpansionWindowHours("Find strong SEO posts on X today", true)).toBe(24);
+    expect(researchExpansionWindowHours("Find SEO trends", false)).toBe(168);
+  });
   it("resolves compact report references only to posts actually provided for analysis", () => {
     const source = "https://x.com/example/status/2000100000000000000";
     const other = "https://x.com/unknown/status/2000200000000000000";

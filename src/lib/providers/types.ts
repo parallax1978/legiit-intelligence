@@ -171,7 +171,10 @@ export interface SocialDataProvider {
     options?: ProviderSearchOptions
   ): Promise<ProviderSearchResult>;
 
-  lookupProfileByUsername(username: string): Promise<ProviderProfileLookupResult>;
+  lookupProfileByUsername(
+    username: string,
+    options?: { timeoutMs?: number; requireNativeEvidence?: boolean },
+  ): Promise<ProviderProfileLookupResult>;
 
   lookupProfilesByIds(ids: string[]): Promise<{
     profiles: NormalizedProfile[];

@@ -100,7 +100,7 @@ describe("live performance research flow", () => {
     mocks.ingest.mockResolvedValue({ discoveredAuthorExternalIds: [], uniqueNewPosts: 3, duplicatePostsUpdated: 0 });
     mocks.chat.mockImplementation(async ({ operation, schema, userPrompt }) => {
       const content = operation === "intelligence_plan_intent"
-        ? { coreSubject: "search rankings", initialQueries: ["search rankings experiments", "search optimization case studies"], needsFreshLiveSearch: false }
+        ? { coreSubject: "search rankings", initialQueries: ["search rankings experiments", "search optimization case studies"], needsFreshLiveSearch: false, preferUnknownCreators: true }
         : operation === "intelligence_semantic_relevance_gate"
           ? {
               evaluations: live.posts.map(({ externalId }) => ({
@@ -143,17 +143,79 @@ describe("live performance research flow", () => {
     expect(result.report.evidenceStatus).toBe("grounded");
     expect(result.verifiedSources).toHaveLength(3);
     expect(result.reusedDbCount).toBe(0);
+    expect(mocks.qualify).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ audience: "any" }));
     const saved = mocks.ingest.mock.calls[0]?.[0].posts as NormalizedPost[];
     expect(saved).toHaveLength(3);
     expect(saved[0]?.metrics.impressions).toBe(15_000);
     expect(saved[0]?.provenance.performanceQualification?.value).toBe(15_000);
   });
 
+  it("synthesizes one content spotlight when only one post qualifies for the content ideas mission", async () => {
+    mocks.qualify.mockImplementation(async (sources: RelevanceEvaluatedPost[]) => ({
+      qualified: sources.slice(0, 1).map((source): QualifiedPerformanceSource => ({
+        ...source,
+        performanceQualification: {
+          version: 1, method: "absolute_threshold", metric: "views", value: 14_000, floor: 10_000,
+          observedAt: measuredAt, postId: source.externalId, followers: 1500,
+          authorUsername: source.authorUsername, authorVerification: "named_citation",
+        },
+      })),
+      usage: [],
+    }));
+    const standardResponse = mocks.chat.getMockImplementation()!;
+    mocks.chat.mockImplementation(async (request) => {
+      if (!request.operation.startsWith("intelligence_synthesize_report")) return standardResponse(request);
+      expect(request.systemPrompt).toContain("Suggest one topic to try");
+      return {
+        data: request.schema.parse({
+          contentOpportunities: [{
+            proposedTopic: "Walk through a ranking experiment",
+            suggestedHook: "Here’s a test you can repeat",
+            recommendedFormat: "Annotated walkthrough",
+            supportingResearch: "One cited post describes a ranking experiment.",
+            supportingSourceUrls: ["S1"],
+          }],
+          keyDiscoveries: [{
+            finding: "Ranking experiments are a trend",
+            observedEvidence: "Only one example",
+            sourceUrls: ["S1"],
+          }],
+        }),
+        costUsd: 0.001,
+        model: "grok-test",
+      };
+    });
+
+    const result = await runAutonomousIntelligenceResearch({
+      prompt: "Find a useful idea about search rankings",
+      agentType: "agent_content_opportunities",
+      bypassCache: true,
+    });
+
+    expect(result.verifiedSources).toHaveLength(1);
+    expect(result.report.evidenceStatus).toBe("grounded");
+    expect(result.report.keyDiscoveries).toEqual([]);
+    expect(result.report.contentOpportunities).toMatchObject([{
+      proposedTopic: "Walk through a ranking experiment",
+      supportingSourceUrls: [result.verifiedSources[0]!.canonicalUrl],
+    }]);
+  });
+
   it("expands the search when no posts qualify and publishes no conclusions", async () => {
-    mocks.qualify.mockResolvedValue({ qualified: [], usage: [] });
-    const result = await runAutonomousIntelligenceResearch({ prompt: "Find strong search ranking posts" });
+    const comparisonPasses: string[][] = [];
+    mocks.qualify.mockImplementation(async (_sources, options) => {
+      if (options.maxAuthorLookups > 0) comparisonPasses.push([...options.excludeLookupAuthors]);
+      return {
+        qualified: [],
+        usage: [],
+        lookupAuthors: comparisonPasses.length === 1 && options.maxAuthorLookups > 0 ? ["maker1"] : [],
+      };
+    });
+    const result = await runAutonomousIntelligenceResearch({ prompt: "Find standout posts about search rankings on X." });
     expect(mocks.searchPosts).toHaveBeenCalledTimes(4);
     expect(result.searchRounds.some((round) => round.purpose === "refinement")).toBe(true);
+    expect(mocks.searchPosts.mock.calls.at(-1)?.[1].startTime).toBe("2026-11-25T12:01:00.000Z");
+    expect(comparisonPasses).toEqual([[], ["maker1"]]);
     expect(result.report.evidenceStatus).toBe("insufficient");
     expect(result.verifiedSources).toHaveLength(0);
     expect(mocks.ingest).not.toHaveBeenCalled();

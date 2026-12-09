@@ -148,6 +148,22 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
     expect(result.posts[0]?.provenance.citationUrl).toBe(post.url);
   });
 
+  it("directs a smaller-creator search toward observed engagement instead of topical mentions", async () => {
+    const provider = new XaiGrokProvider({
+      apiKey: MOCK_XAI_KEY,
+      fetchFn: async (_input, init) => {
+        const request = JSON.parse(String(init?.body));
+        expect(request.input).toContain("strong observed performance");
+        expect(request.instructions).toContain("engagement filters");
+        expect(request.instructions).toContain("10000 views");
+        expect(request.instructions).toContain("25000");
+        return Response.json({ output_text: '{"posts":[]}' });
+      },
+    });
+
+    await provider.searchPosts("Technical SEO", { performanceGoal: "smaller_creators" });
+  });
+
   it("uses date and cursor bounds for search results", async () => {
     const future = snowflakeId(Date.now() + 3_600_000);
     const second = snowflakeId(POST_TIME + 1);
@@ -229,6 +245,20 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
     expect(accepted.profile?.followersCount).toBe(999102);
     expect(accepted.profile?.followingCount).toBeNull();
     expect(accepted.profile?.verifiedType).toBe("Blue Verified");
+  });
+
+  it("requires native profile evidence before strict audience lookup accepts a follower count", async () => {
+    const profile = { found: true, protected: false, username: "seoexpert", followers_count: 1_234 };
+    const lookup = (body: Record<string, unknown>, attributes = profile) =>
+      new XaiGrokProvider({
+        apiKey: MOCK_XAI_KEY,
+        fetchFn: async () => Response.json({ output_text: JSON.stringify(attributes), ...body }),
+      }).lookupProfileByUsername("seoexpert", { requireNativeEvidence: true });
+
+    expect((await lookup({})).profile).toBeNull();
+    expect((await lookup({ citations: ["https://x.com/someone_else"] })).profile).toBeNull();
+    expect((await lookup({ citations: ["https://x.com/seoexpert"] }, { ...profile, protected: true })).profile).toBeNull();
+    expect((await lookup({ citations: ["https://x.com/seoexpert"] })).profile?.followersCount).toBe(1_234);
   });
 
   it("maps xAI credit-exhausted HTTP 403 to non-retryable CREDITS_EXHAUSTED ProviderError", async () => {

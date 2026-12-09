@@ -40,6 +40,9 @@ export async function generateOriginalContentFromResearch(params: {
   businessContext?: UserBusinessContext | null;
   verifiedSources: RelevanceEvaluatedPost[];
   researchSummary: string;
+  userId?: string | null;
+  sessionId?: string | null;
+  agentType?: string | null;
 }): Promise<{
   pieces: GeneratedContentPiece[];
   model: string;
@@ -75,6 +78,10 @@ Objectives: ${params.businessContext.contentObjectives || "Not specified"}`
 
   const res = await callGrokStructuredJson({
     operation: "intelligence_generate_original_content",
+    taskType: "content_generation",
+    userId: params.userId,
+    sessionId: params.sessionId,
+    agentType: params.agentType,
     schema: GeneratedPiecesSchema,
     temperature: 0.55,
     systemPrompt: `You are Legiit Intelligence's original content strategist powered by Grok.

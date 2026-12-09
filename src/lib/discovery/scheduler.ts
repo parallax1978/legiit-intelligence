@@ -1,4 +1,5 @@
 import "server-only";
+import crypto from "crypto";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 
@@ -74,15 +75,28 @@ export async function ensureSeededDiscoveryQueries(): Promise<number> {
   return inserted;
 }
 
+export function normalizeQueryForDedupe(query: string): string {
+  return query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function hashNormalizedQuery(query: string): string {
+  return crypto.createHash("sha256").update(normalizeQueryForDedupe(query)).digest("hex");
+}
+
 /**
- * Schedules bounded discovery + metric refresh jobs using yield-weighted capacity allocation:
- * - ~80% allocated to highest useful unique yield queries ready for execution
- * - ~20% reserved for exploration queries so unknown creators & niches keep expanding
- * - Schedules fresh/accelerating post metric refreshes more frequently than older posts
+ * Schedules bounded, demand-prioritized discovery + metric refresh jobs:
+ * - Prioritizes `user_search_gap` topics driven by real user research demand first
+ * - Skips queries still within active `query_dedupe_ledger` cooldown to eliminate duplicate search burn
+ * - Caps default batch size to 2 queries (8 results each) and refreshes up to 6 fresh posts every 6h
  */
 export async function scheduleAutonomousDiscoveryCycle(): Promise<{
   enqueuedDiscoveryJobs: number;
   enqueuedRefreshJobs: number;
+  skippedCooldownQueries: number;
 }> {
   await assertCollectionAllowed();
   const db = createServiceRoleClient();
@@ -97,56 +111,94 @@ export async function scheduleAutonomousDiscoveryCycle(): Promise<{
     .maybeSingle();
 
   const policy = (policyRow?.value as Record<string, number> | undefined) ?? {};
-  const maxJobs = Math.max(1, Math.min(policy.max_jobs_per_cron ?? 5, 15));
-  const explorationRatio = Math.max(0.1, Math.min(policy.exploration_ratio ?? 0.2, 0.5));
-  const explorationSlots = Math.max(1, Math.round(maxJobs * explorationRatio));
-  const exploitSlots = Math.max(1, maxJobs - explorationSlots);
-
+  const maxJobs = Math.max(1, Math.min(policy.max_jobs_per_cron ?? 2, 10));
+  const maxResultsPerSearch = Math.max(5, Math.min(policy.max_results_per_search ?? 8, 12));
   const nowIso = new Date().toISOString();
 
-  const [{ data: exploitQueries }, { data: exploreQueries }] = await Promise.all([
-    db
-      .from("discovery_queries")
-      .select("id, topic_id, query_text, last_cursor, newest_external_id")
-      .eq("status", "active")
-      .eq("is_exploration_slot", false)
-      .lte("next_run_at", nowIso)
-      .order("yield_score", { ascending: false })
-      .order("last_run_at", { ascending: true, nullsFirst: true })
-      .limit(exploitSlots),
-    db
-      .from("discovery_queries")
-      .select("id, topic_id, query_text, last_cursor, newest_external_id")
-      .eq("status", "active")
-      .eq("is_exploration_slot", true)
-      .lte("next_run_at", nowIso)
-      .order("last_run_at", { ascending: true, nullsFirst: true })
-      .limit(explorationSlots),
-  ]);
+  // 1. Prioritize demand-driven queries (`user_search_gap`), then highest-yield core queries, then 1 exploration slot
+  const [{ data: demandQueries }, { data: exploitQueries }, { data: exploreQueries }, { data: activeCooldowns }] =
+    await Promise.all([
+      db
+        .from("discovery_queries")
+        .select("id, topic_id, query_text, last_cursor, newest_external_id, query_variant_type")
+        .eq("status", "active")
+        .eq("query_variant_type", "user_search_gap")
+        .lte("next_run_at", nowIso)
+        .order("last_run_at", { ascending: true, nullsFirst: true })
+        .limit(maxJobs),
+      db
+        .from("discovery_queries")
+        .select("id, topic_id, query_text, last_cursor, newest_external_id, query_variant_type")
+        .eq("status", "active")
+        .eq("is_exploration_slot", false)
+        .neq("query_variant_type", "user_search_gap")
+        .lte("next_run_at", nowIso)
+        .order("yield_score", { ascending: false })
+        .order("last_run_at", { ascending: true, nullsFirst: true })
+        .limit(maxJobs * 2),
+      db
+        .from("discovery_queries")
+        .select("id, topic_id, query_text, last_cursor, newest_external_id, query_variant_type")
+        .eq("status", "active")
+        .eq("is_exploration_slot", true)
+        .lte("next_run_at", nowIso)
+        .order("last_run_at", { ascending: true, nullsFirst: true })
+        .limit(Math.max(1, maxJobs)),
+      db
+        .from("query_dedupe_ledger")
+        .select("query_hash")
+        .gt("cooldown_until", nowIso),
+    ]);
 
-  const selected = [...(exploitQueries ?? []), ...(exploreQueries ?? [])];
+  const cooldownHashes = new Set((activeCooldowns ?? []).map((r) => String(r.query_hash)));
+
+  const candidatePool = [
+    ...(demandQueries ?? []),
+    ...(exploitQueries ?? []),
+    ...(exploreQueries ?? []),
+  ];
+
+  const selected: typeof candidatePool = [];
+  const seenIds = new Set<string>();
+  let skippedCooldownQueries = 0;
+
+  for (const dq of candidatePool) {
+    if (selected.length >= maxJobs) break;
+    const id = String(dq.id);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const qHash = hashNormalizedQuery(String(dq.query_text));
+    if (cooldownHashes.has(qHash)) {
+      skippedCooldownQueries += 1;
+      continue;
+    }
+    selected.push(dq);
+  }
+
   let enqueuedDiscoveryJobs = 0;
+  const sixHourBucket = Math.floor(Date.now() / (6 * 3_600_000));
 
   for (const dq of selected) {
-    const dedupeKey = `discovery:${dq.id}:${new Date().toISOString().slice(0, 13)}`;
+    const dedupeKey = `discovery:${dq.id}:${sixHourBucket}`;
     const { error } = await db.from("jobs").insert({
       job_type: "discovery_search",
       dedupe_key: dedupeKey,
-      priority: 60,
+      priority: dq.query_variant_type === "user_search_gap" ? 75 : 60,
       payload: {
         discovery_query_id: dq.id,
         topic_id: dq.topic_id,
         query_text: dq.query_text,
         since_id: dq.newest_external_id,
-        max_results: policy.max_results_per_search ?? 50,
+        max_results: maxResultsPerSearch,
       },
     });
     if (!error) enqueuedDiscoveryJobs += 1;
   }
 
-  // Schedule batch metric refresh prioritizing fresh posts (< 48h old) that haven't been refreshed recently
+  // Schedule bounded metric refresh (max 6 fresh posts every 6 hours) to preserve velocity signals without burning credits
   const freshCutoff = new Date(
-    Date.now() - (policy.fresh_refresh_minutes ?? 60) * 60_000
+    Date.now() - (policy.fresh_refresh_minutes ?? 360) * 60_000
   ).toISOString();
   const recentWindow = new Date(Date.now() - 48 * 3_600_000).toISOString();
 
@@ -156,21 +208,21 @@ export async function scheduleAutonomousDiscoveryCycle(): Promise<{
     .eq("deletion_state", "active")
     .gte("published_at", recentWindow)
     .lt("latest_metrics_observed_at", freshCutoff)
-    .order("published_at", { ascending: false })
-    .limit(50);
+    .order("latest_engagement", { ascending: false, nullsFirst: false })
+    .limit(6);
 
   let enqueuedRefreshJobs = 0;
   if (freshPosts && freshPosts.length > 0) {
     const ids = freshPosts.map((p) => String(p.external_id));
-    const dedupeKey = `refresh:fresh:${new Date().toISOString().slice(0, 13)}`;
+    const dedupeKey = `refresh:fresh:${sixHourBucket}`;
     const { error } = await db.from("jobs").insert({
       job_type: "batch_metrics_refresh",
       dedupe_key: dedupeKey,
-      priority: 75,
+      priority: 50,
       payload: { external_post_ids: ids },
     });
     if (!error) enqueuedRefreshJobs += 1;
   }
 
-  return { enqueuedDiscoveryJobs, enqueuedRefreshJobs };
+  return { enqueuedDiscoveryJobs, enqueuedRefreshJobs, skippedCooldownQueries };
 }

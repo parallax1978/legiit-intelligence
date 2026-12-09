@@ -13,12 +13,10 @@ import {
   type ProviderUsageEvent,
   type SocialDataProvider,
 } from "@/lib/providers/types";
+import { computeCostBreakdown } from "@/lib/intelligence/model-router";
 
 export const XAI_API_BASE_URL = "https://api.x.ai/v1";
 export const DEFAULT_XAI_SEARCH_MODEL = "grok-4.20-0309-non-reasoning";
-
-const XAI_ESTIMATED_POST_USD = 0.005;
-const XAI_ESTIMATED_PROFILE_USD = 0.01;
 
 const VALID_FORMATS = new Set<ContentFormat>([
   "text",
@@ -153,6 +151,12 @@ interface XaiResponsesBody {
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
+    input_tokens_details?: {
+      cached_tokens?: number;
+    };
+    output_tokens_details?: {
+      reasoning_tokens?: number;
+    };
     cost_in_usd_ticks?: number;
     server_side_tool_usage_details?: {
       x_search_calls?: number;
@@ -577,12 +581,24 @@ export class XaiGrokProvider implements SocialDataProvider {
       });
     }
 
-    const fetchedPostsCount = toolDetails?.x_posts_fetched ?? posts.length;
-    const ticks = body.usage?.cost_in_usd_ticks;
-    const estimatedCostUsd =
-      typeof ticks === "number" && Number.isFinite(ticks) && ticks > 0
-        ? Number((ticks / 1e10).toFixed(6))
-        : Number((fetchedPostsCount * XAI_ESTIMATED_POST_USD).toFixed(6));
+    const tokensIn = body.usage?.input_tokens ?? 0;
+    const cachedTokens = body.usage?.input_tokens_details?.cached_tokens ?? 0;
+    const tokensOut = body.usage?.output_tokens ?? 0;
+    const reasoningTokens = body.usage?.output_tokens_details?.reasoning_tokens ?? 0;
+    const xSearchCalls = toolDetails?.x_search_calls ?? 1;
+    const xPostsFetched = toolDetails?.x_posts_fetched ?? posts.length;
+    const xUsersFetched = toolDetails?.x_users_fetched ?? 0;
+
+    const cost = computeCostBreakdown({
+      model: this.model,
+      inputTokens: tokensIn,
+      cachedTokens,
+      outputTokens: tokensOut,
+      reasoningTokens,
+      xPostsFetched,
+      xUsersFetched,
+      costInUsdTicks: body.usage?.cost_in_usd_ticks,
+    });
 
     return {
       posts,
@@ -591,10 +607,18 @@ export class XaiGrokProvider implements SocialDataProvider {
       filteredNonEnglishCount,
       usage: {
         provider: "xai_grok",
+        modelName: this.model,
         endpoint,
         operation,
         requestCount: 1,
         recordsReturned: posts.length,
+        tokensIn,
+        tokensOut,
+        cachedTokens,
+        reasoningTokens,
+        xSearchCalls,
+        xPostsFetched,
+        xUsersFetched,
         httpStatus,
         latencyMs,
         rateLimit: {
@@ -603,7 +627,9 @@ export class XaiGrokProvider implements SocialDataProvider {
           resetAtIso: null,
           retryAfterSeconds: null,
         },
-        estimatedCostUsd,
+        actualCostUsd: cost.actualCostUsd,
+        estimatedCostUsd: cost.estimatedCostUsd,
+        costSource: cost.costSource,
       },
     };
   }
@@ -625,7 +651,7 @@ export class XaiGrokProvider implements SocialDataProvider {
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_search_posts",
-      maxTurns: options.maxTurns ?? 2,
+      maxTurns: options.maxTurns ?? 1,
       jsonSchema: { name: "x_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         from_date: fromDate,
@@ -663,6 +689,7 @@ STRICT DATA INTEGRITY RULES:
     const clean = sanitizeUsername(username);
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_lookup_profile",
+      maxTurns: 1,
       jsonSchema: { name: "x_profile_payload", schema: XAI_PROFILE_JSON_SCHEMA },
       instructions: `You MUST invoke x_user_search via the x_search tool to fetch live public X profile data for @${clean}.
 STRICT DATA INTEGRITY RULES:
@@ -730,8 +757,24 @@ STRICT DATA INTEGRITY RULES:
           }
         : null;
 
-    const ticks = body.usage?.cost_in_usd_ticks;
-    const fetchedUsersCount = toolDetails?.x_users_fetched ?? (profile ? 1 : 0);
+    const tokensIn = body.usage?.input_tokens ?? 0;
+    const cachedTokens = body.usage?.input_tokens_details?.cached_tokens ?? 0;
+    const tokensOut = body.usage?.output_tokens ?? 0;
+    const reasoningTokens = body.usage?.output_tokens_details?.reasoning_tokens ?? 0;
+    const xSearchCalls = toolDetails?.x_search_calls ?? 1;
+    const xUsersFetched = toolDetails?.x_users_fetched ?? (profile ? 1 : 0);
+    const xPostsFetched = toolDetails?.x_posts_fetched ?? 0;
+    const cost = computeCostBreakdown({
+      model: this.model,
+      inputTokens: tokensIn,
+      cachedTokens,
+      outputTokens: tokensOut,
+      reasoningTokens,
+      xPostsFetched,
+      xUsersFetched,
+      costInUsdTicks: body.usage?.cost_in_usd_ticks,
+    });
+
     return {
       profile,
       unavailableReason: !profile
@@ -741,17 +784,24 @@ STRICT DATA INTEGRITY RULES:
           : null,
       usage: {
         provider: "xai_grok",
+        modelName: this.model,
         endpoint: "/v1/responses#x_user_search",
         operation: "xai_lookup_profile",
         requestCount: 1,
         recordsReturned: profile ? 1 : 0,
+        tokensIn,
+        tokensOut,
+        cachedTokens,
+        reasoningTokens,
+        xSearchCalls,
+        xPostsFetched,
+        xUsersFetched,
         httpStatus,
         latencyMs,
         rateLimit: { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
-        estimatedCostUsd:
-          typeof ticks === "number" && ticks > 0
-            ? Number((ticks / 1e10).toFixed(6))
-            : Number((fetchedUsersCount * XAI_ESTIMATED_PROFILE_USD).toFixed(6)),
+        actualCostUsd: cost.actualCostUsd,
+        estimatedCostUsd: cost.estimatedCostUsd,
+        costSource: cost.costSource,
       },
     };
   }
@@ -771,11 +821,30 @@ STRICT DATA INTEGRITY RULES:
     const unavailableUserIds: Array<{ externalId: string; reason: string }> = [];
     let totalLatency = 0;
     let totalCost = 0;
+    let totalActualCost = 0;
+    let allProviderReported = handles.length > 0;
+    let totalTokensIn = 0;
+    let totalTokensOut = 0;
+    let totalCachedTokens = 0;
+    let totalReasoningTokens = 0;
+    let totalSearchCalls = 0;
+    let totalUsersFetched = 0;
 
     for (const h of handles) {
       const res = await this.lookupProfileByUsername(h);
       totalLatency += res.usage.latencyMs;
       totalCost += res.usage.estimatedCostUsd;
+      totalTokensIn += res.usage.tokensIn ?? 0;
+      totalTokensOut += res.usage.tokensOut ?? 0;
+      totalCachedTokens += res.usage.cachedTokens ?? 0;
+      totalReasoningTokens += res.usage.reasoningTokens ?? 0;
+      totalSearchCalls += res.usage.xSearchCalls ?? 0;
+      totalUsersFetched += res.usage.xUsersFetched ?? 0;
+      if (res.usage.actualCostUsd != null) {
+        totalActualCost += res.usage.actualCostUsd;
+      } else {
+        allProviderReported = false;
+      }
       if (res.profile) profiles.push(res.profile);
       else
         unavailableUserIds.push({
@@ -789,14 +858,24 @@ STRICT DATA INTEGRITY RULES:
       unavailableUserIds,
       usage: {
         provider: "xai_grok",
+        modelName: this.model,
         endpoint: "/v1/responses#x_user_search",
         operation: "xai_batch_lookup_profiles",
         requestCount: handles.length,
         recordsReturned: profiles.length,
+        tokensIn: totalTokensIn,
+        tokensOut: totalTokensOut,
+        cachedTokens: totalCachedTokens,
+        reasoningTokens: totalReasoningTokens,
+        xSearchCalls: totalSearchCalls,
+        xPostsFetched: 0,
+        xUsersFetched: totalUsersFetched,
         httpStatus: 200,
         latencyMs: totalLatency,
         rateLimit: { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
+        actualCostUsd: allProviderReported ? Number(totalActualCost.toFixed(6)) : null,
         estimatedCostUsd: Number(totalCost.toFixed(6)),
+        costSource: allProviderReported ? "provider_reported" : "estimated",
       },
     };
   }
@@ -814,6 +893,7 @@ STRICT DATA INTEGRITY RULES:
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_user_timeline",
+      maxTurns: 1,
       jsonSchema: { name: "x_timeline_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         allowed_x_handles: [cleanHandle],
@@ -856,20 +936,31 @@ STRICT DATA INTEGRITY RULES:
         unavailablePostIds: [],
         usage: {
           provider: "xai_grok",
+          modelName: this.model,
           endpoint: "/v1/responses#x_thread_fetch",
           operation: "xai_batch_lookup_posts",
           requestCount: 0,
           recordsReturned: 0,
+          tokensIn: 0,
+          tokensOut: 0,
+          cachedTokens: 0,
+          reasoningTokens: 0,
+          xSearchCalls: 0,
+          xPostsFetched: 0,
+          xUsersFetched: 0,
           httpStatus: 200,
           latencyMs: 0,
           rateLimit: { limit: null, remaining: null, resetAtIso: null, retryAfterSeconds: null },
+          actualCostUsd: 0,
           estimatedCostUsd: 0,
+          costSource: "cached",
         },
       };
     }
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_batch_lookup_posts",
+      maxTurns: 1,
       jsonSchema: { name: "x_refresh_posts_payload", schema: XAI_REFRESH_POSTS_JSON_SCHEMA },
       instructions: `You MUST call x_thread_fetch via x_search for each requested post ID to fetch its current live text and observed public metrics.
 STRICT DATA INTEGRITY RULES:

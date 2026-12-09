@@ -110,6 +110,9 @@ export async function POST(request: Request) {
       businessContext,
       verifiedSources,
       researchSummary,
+      userId: user?.id ?? null,
+      sessionId: parsed.data.sessionId ?? null,
+      agentType: "user_content_generation",
     });
     return NextResponse.json({
       ok: true,

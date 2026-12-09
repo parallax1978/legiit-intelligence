@@ -5,7 +5,7 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getSocialDataProvider } from "@/lib/providers/registry";
 import { runBoundedWorkerBatch } from "@/lib/jobs/worker";
 import { scheduleAutonomousDiscoveryCycle } from "@/lib/discovery/scheduler";
-import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
+import { assertCollectionAllowed, recordProviderUsage } from "@/lib/ingestion/pipeline";
 
 const AdminActionSchema = z.discriminatedUnion("action", [
   z.object({
@@ -161,7 +161,7 @@ export async function POST(request: Request) {
             fresh_refresh_minutes: data.freshRefreshMinutes,
             retention_days: data.retentionDays,
             exploration_ratio: 0.2,
-            max_results_per_search: 50,
+            max_results_per_search: 8,
           },
           updated_by: admin.id,
           updated_at: nowIso,
@@ -285,7 +285,7 @@ export async function POST(request: Request) {
 
       case "run_intelligence_agent": {
         const { runAutonomousAgentCycle } = await import("@/lib/intelligence/agents");
-        const agentRes = await runAutonomousAgentCycle();
+        const agentRes = await runAutonomousAgentCycle(undefined, { force: true });
         return NextResponse.json({ ok: true, agent: agentRes });
       }
 
@@ -294,6 +294,12 @@ export async function POST(request: Request) {
         const provider = getSocialDataProvider("x");
         const result = await provider.searchPosts("SEO content marketing case study", {
           maxResults: 6,
+          maxTurns: 1,
+        });
+        await recordProviderUsage(result.usage, {
+          uniqueRecordsIngested: 0,
+          userId: admin.id,
+          agentType: "admin_smoke_test",
         });
         return NextResponse.json({
           ok: true,
@@ -303,7 +309,9 @@ export async function POST(request: Request) {
             profilesDiscovered: result.profiles.length,
             filteredNonEnglish: result.filteredNonEnglishCount,
             latencyMs: result.usage.latencyMs,
+            actualCostUsd: result.usage.actualCostUsd ?? null,
             estimatedCostUsd: result.usage.estimatedCostUsd,
+            costSource: result.usage.costSource ?? "estimated",
             missingImpressions: result.posts.filter((p) => p.metrics.impressions === null).length,
           },
         });

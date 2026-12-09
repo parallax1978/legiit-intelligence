@@ -205,6 +205,7 @@ export interface ResearchTurnResult {
   xaiCostUsd: number;
   durationMs: number;
   createdAt: string;
+  servedFromCache?: boolean;
 }
 
 export interface IntelligenceBriefingRecord {

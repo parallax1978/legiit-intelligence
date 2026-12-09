@@ -9,30 +9,29 @@ import {
   type SearchFilters,
 } from "@/lib/search/filters";
 import type { IndexedPostItem } from "@/lib/supabase/types";
+import { computeCostBreakdown } from "@/lib/intelligence/model-router";
 
 export const TOPIC_CLASSIFIER_PROMPT_VERSION = "topic-classifier-v1";
 export const RESEARCH_FILTER_PROMPT_VERSION = "research-filter-v1";
 export const RESEARCH_SYNTHESIS_PROMPT_VERSION = "research-synthesis-v1";
 export const CREATOR_ASSESSMENT_PROMPT_VERSION = "creator-assessment-v1";
 
-// Reference Grok token pricing fallback when cost_in_usd_ticks is omitted ($/1M tokens)
-const ESTIMATED_INPUT_PER_MILLION_USD = 0.5;
-const ESTIMATED_OUTPUT_PER_MILLION_USD = 1.5;
-
 export function estimateGrokAiCostUsd(
   tokensIn: number,
   tokensOut: number,
-  costInUsdTicks?: number
+  costInUsdTicks?: number,
+  model = "grok-4.20-0309-non-reasoning",
+  cachedTokens = 0,
+  reasoningTokens = 0
 ): number {
-  if (typeof costInUsdTicks === "number" && Number.isFinite(costInUsdTicks) && costInUsdTicks > 0) {
-    return Number((costInUsdTicks / 1e10).toFixed(6));
-  }
-  return Number(
-    (
-      (tokensIn / 1_000_000) * ESTIMATED_INPUT_PER_MILLION_USD +
-      (tokensOut / 1_000_000) * ESTIMATED_OUTPUT_PER_MILLION_USD
-    ).toFixed(6)
-  );
+  return computeCostBreakdown({
+    model,
+    inputTokens: tokensIn,
+    cachedTokens,
+    outputTokens: tokensOut,
+    reasoningTokens,
+    costInUsdTicks,
+  }).estimatedCostUsd;
 }
 
 /**
@@ -114,6 +113,28 @@ async function callGrokJson<T>(params: {
     if (cached?.result) {
       const parsed = params.schema.safeParse(cached.result);
       if (parsed.success) {
+        try {
+          await db.from("provider_usage").insert({
+            provider: "xai_grok",
+            model_name: model,
+            endpoint: "/v1/chat/completions",
+            operation: params.operation,
+            request_count: 0,
+            records_returned: 1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            http_status: 200,
+            latency_ms: 1,
+            actual_cost_usd: 0,
+            estimated_cost_usd: 0,
+            cost_source: "cached",
+            cache_hit: true,
+          });
+        } catch {
+          // Non-fatal telemetry insert
+        }
         return {
           data: parsed.data,
           model,
@@ -152,6 +173,8 @@ async function callGrokJson<T>(params: {
     usage?: {
       prompt_tokens?: number;
       completion_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+      completion_tokens_details?: { reasoning_tokens?: number };
       cost_in_usd_ticks?: number;
     };
     error?: string | { message?: string };
@@ -167,12 +190,17 @@ async function callGrokJson<T>(params: {
 
   const rawContent = payload.choices?.[0]?.message?.content ?? "{}";
   const tokensIn = payload.usage?.prompt_tokens ?? 0;
+  const cachedTokens = payload.usage?.prompt_tokens_details?.cached_tokens ?? 0;
   const tokensOut = payload.usage?.completion_tokens ?? 0;
-  const estimatedCostUsd = estimateGrokAiCostUsd(
-    tokensIn,
-    tokensOut,
-    payload.usage?.cost_in_usd_ticks
-  );
+  const reasoningTokens = payload.usage?.completion_tokens_details?.reasoning_tokens ?? 0;
+  const cost = computeCostBreakdown({
+    model,
+    inputTokens: tokensIn,
+    cachedTokens,
+    outputTokens: tokensOut,
+    reasoningTokens,
+    costInUsdTicks: payload.usage?.cost_in_usd_ticks,
+  });
 
   let parsedJson: unknown;
   try {
@@ -184,33 +212,43 @@ async function callGrokJson<T>(params: {
   const validated = params.schema.parse(parsedJson);
 
   if (db) {
-    void db.from("provider_usage").insert({
-      provider: "xai_grok",
-      endpoint: "/v1/chat/completions",
-      operation: params.operation,
-      request_count: 1,
-      records_returned: 1,
-      tokens_in: tokensIn,
-      tokens_out: tokensOut,
-      http_status: res.status,
-      latency_ms: latencyMs,
-      estimated_cost_usd: estimatedCostUsd,
-    });
+    try {
+      await db.from("provider_usage").insert({
+        provider: "xai_grok",
+        model_name: model,
+        endpoint: "/v1/chat/completions",
+        operation: params.operation,
+        request_count: 1,
+        records_returned: 1,
+        tokens_in: tokensIn,
+        tokens_out: tokensOut,
+        cached_tokens: cachedTokens,
+        reasoning_tokens: reasoningTokens,
+        http_status: res.status,
+        latency_ms: latencyMs,
+        actual_cost_usd: cost.actualCostUsd,
+        estimated_cost_usd: cost.estimatedCostUsd,
+        cost_source: cost.costSource,
+        cache_hit: false,
+      });
 
-    if (params.cacheKey) {
-      void db.from("ai_classification_cache").upsert(
-        {
-          content_hash: params.cacheKey.contentHash,
-          model_name: model,
-          prompt_version: params.cacheKey.promptVersion,
-          task_type: params.cacheKey.taskType,
-          result: validated as Record<string, unknown>,
-          tokens_in: tokensIn,
-          tokens_out: tokensOut,
-          estimated_cost_usd: estimatedCostUsd,
-        },
-        { onConflict: "content_hash,model_name,prompt_version,task_type" }
-      );
+      if (params.cacheKey) {
+        await db.from("ai_classification_cache").upsert(
+          {
+            content_hash: params.cacheKey.contentHash,
+            model_name: model,
+            prompt_version: params.cacheKey.promptVersion,
+            task_type: params.cacheKey.taskType,
+            result: validated as Record<string, unknown>,
+            tokens_in: tokensIn,
+            tokens_out: tokensOut,
+            estimated_cost_usd: cost.estimatedCostUsd,
+          },
+          { onConflict: "content_hash,model_name,prompt_version,task_type" }
+        );
+      }
+    } catch {
+      // Never block request on telemetry insert
     }
   }
 
@@ -219,7 +257,7 @@ async function callGrokJson<T>(params: {
     model,
     tokensIn,
     tokensOut,
-    estimatedCostUsd,
+    estimatedCostUsd: cost.estimatedCostUsd,
     cached: false,
   };
 }

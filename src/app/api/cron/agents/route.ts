@@ -15,9 +15,10 @@ export async function GET(request: Request) {
   const typeParam = url.searchParams.get("type") as
     | IntelligenceBriefingRecord["briefing_type"]
     | null;
+  const force = url.searchParams.get("force") === "true";
 
   try {
-    const result = await runAutonomousAgentCycle(typeParam ?? undefined);
+    const result = await runAutonomousAgentCycle(typeParam ?? undefined, { force });
     return NextResponse.json({ ok: true, result });
   } catch (err) {
     return NextResponse.json(

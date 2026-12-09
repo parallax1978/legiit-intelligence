@@ -108,9 +108,16 @@ export function IntelligenceReportView({
             {turn.userPrompt}
           </p>
         </div>
-        <span className="shrink-0 rounded-full bg-white dark:bg-[#0B111E] border border-[#E4E7EC] dark:border-[#2B3648] px-2.5 py-1 text-[11px] font-medium text-[#475467] dark:text-[#98A2B3] tabular-nums">
-          {(turn.durationMs / 1000).toFixed(1)}s
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {turn.servedFromCache && (
+            <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+              Instant Shared Cache
+            </span>
+          )}
+          <span className="rounded-full bg-white dark:bg-[#0B111E] border border-[#E4E7EC] dark:border-[#2B3648] px-2.5 py-1 text-[11px] font-medium text-[#475467] dark:text-[#98A2B3] tabular-nums">
+            {(turn.durationMs / 1000).toFixed(1)}s
+          </span>
+        </div>
       </div>
 
       {/* Main Executive Intelligence Card */}

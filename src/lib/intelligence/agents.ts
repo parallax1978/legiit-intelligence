@@ -32,13 +32,15 @@ const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
 ];
 
 export async function runSingleIntelligenceAgentMission(
-  mission: AgentMission
+  mission: AgentMission,
+  options?: { forceLiveSearch?: boolean }
 ): Promise<{
   briefingId: string | null;
   briefingType: string;
   verifiedSources: number;
   discoveredCreators: number;
   costUsd: number;
+  skippedFresh?: boolean;
 }> {
   await assertCollectionAllowed();
   const db = createServiceRoleClient();
@@ -46,7 +48,9 @@ export async function runSingleIntelligenceAgentMission(
 
   const result = await runAutonomousIntelligenceResearch({
     prompt: mission.prompt,
-    forceLiveSearch: true,
+    forceLiveSearch: Boolean(options?.forceLiveSearch),
+    bypassCache: true,
+    agentType: `agent_${mission.briefingType}`,
   });
 
   // Deactivate stale active briefings of the same type before inserting fresh one
@@ -107,24 +111,41 @@ export async function runSingleIntelligenceAgentMission(
   };
 }
 
+const MIN_BRIEFING_REFRESH_AGE_MS = 5.5 * 3_600_000;
+
 /**
  * Runs ONE autonomous background intelligence agent rotation per cron invocation
  * (keeps execution comfortably inside Vercel serverless 60s timeout) and rotates across
  * trending/emerging topics, SEO/marketing opportunities, and controversial entrepreneur discussions.
- * Also schedules follow-up lead jobs if none are queued.
+ * Skips redundant execution if the oldest active briefing is fresher than 5.5 hours unless forced.
  */
 export async function runAutonomousAgentCycle(
-  specificType?: IntelligenceBriefingRecord["briefing_type"]
+  specificType?: IntelligenceBriefingRecord["briefing_type"],
+  options?: { force?: boolean }
 ): Promise<{
   executedMission: string;
   briefingId: string | null;
   verifiedSources: number;
   discoveredCreators: number;
   costUsd: number;
+  skippedFresh?: boolean;
 }> {
   await assertCollectionAllowed();
   const db = createServiceRoleClient();
   if (!db) throw new Error("Supabase service client required.");
+
+  const { data: existing } = await db
+    .from("intelligence_briefings")
+    .select("id, briefing_type, generated_at")
+    .is("user_id", null)
+    .eq("is_active", true);
+
+  const lastRunByType = new Map(
+    (existing ?? []).map((r) => [
+      String(r.briefing_type),
+      { id: String(r.id), generatedAtMs: new Date(String(r.generated_at)).getTime() },
+    ])
+  );
 
   let mission: AgentMission | undefined;
   if (specificType) {
@@ -132,25 +153,32 @@ export async function runAutonomousAgentCycle(
   }
 
   if (!mission) {
-    // Pick whichever mission has the oldest (or missing) active briefing
-    const { data: existing } = await db
-      .from("intelligence_briefings")
-      .select("briefing_type, generated_at")
-      .is("user_id", null)
-      .eq("is_active", true);
-
-    const lastRunByType = new Map(
-      (existing ?? []).map((r) => [String(r.briefing_type), new Date(String(r.generated_at)).getTime()])
-    );
-
     mission = [...AUTONOMOUS_AGENT_MISSIONS].sort((a, b) => {
-      const ta = lastRunByType.get(a.briefingType) ?? 0;
-      const tb = lastRunByType.get(b.briefingType) ?? 0;
+      const ta = lastRunByType.get(a.briefingType)?.generatedAtMs ?? 0;
+      const tb = lastRunByType.get(b.briefingType)?.generatedAtMs ?? 0;
       return ta - tb;
     })[0]!;
   }
 
-  const res = await runSingleIntelligenceAgentMission(mission);
+  const lastEntry = lastRunByType.get(mission.briefingType);
+  if (
+    !options?.force &&
+    lastEntry &&
+    Date.now() - lastEntry.generatedAtMs < MIN_BRIEFING_REFRESH_AGE_MS
+  ) {
+    return {
+      executedMission: mission.briefingType,
+      briefingId: lastEntry.id,
+      verifiedSources: 0,
+      discoveredCreators: 0,
+      costUsd: 0,
+      skippedFresh: true,
+    };
+  }
+
+  const res = await runSingleIntelligenceAgentMission(mission, {
+    forceLiveSearch: Boolean(options?.force),
+  });
 
   await db.from("audit_events").insert({
     actor_type: "cron",

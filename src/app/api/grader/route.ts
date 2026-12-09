@@ -55,6 +55,8 @@ export async function GET(request: Request) {
         const lookup = await provider.lookupProfileByUsername(username);
         await recordProviderUsage(lookup.usage, {
           uniqueRecordsIngested: lookup.profile ? 1 : 0,
+          userId: user?.id ?? null,
+          agentType: "user_profile_grader",
         });
 
         if (lookup.profile && !lookup.profile.isProtected) {
@@ -67,6 +69,9 @@ export async function GET(request: Request) {
           });
           await recordProviderUsage(timeline.usage, {
             uniqueRecordsIngested: ingested.uniqueNewPosts,
+            duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
+            userId: user?.id ?? null,
+            agentType: "user_profile_grader",
           });
           detail = await getCreatorDetailByUsername(lookup.profile.username);
           liveIndexedNow = Boolean(detail);

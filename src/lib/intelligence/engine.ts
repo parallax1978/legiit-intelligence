@@ -11,6 +11,13 @@ import {
 import type { NormalizedPost, NormalizedProfile } from "@/lib/providers/types";
 import { callGrokStructuredJson, sanitizeUntrustedBlock } from "@/lib/intelligence/grok-json";
 import { generateOriginalContentFromResearch } from "@/lib/intelligence/content-generator";
+import {
+  computeSemanticCacheKey,
+  deterministicPreFilterCandidates,
+  isCandidateFresh,
+  resolveCacheTtlHours,
+} from "@/lib/intelligence/cache-utils";
+import { hashNormalizedQuery, normalizeQueryForDedupe } from "@/lib/discovery/scheduler";
 import type {
   AdaptiveIntelligenceReport,
   CandidateSourcePost,
@@ -359,26 +366,28 @@ async function loadSessionHistory(sessionId: string): Promise<{
       .from("research_turns")
       .select("turn_index, user_prompt, report, verified_sources")
       .eq("session_id", sessionId)
-      .order("turn_index", { ascending: true })
-      .limit(10),
+      .order("turn_index", { ascending: false })
+      .limit(3),
   ]);
 
   if (!sess) return { session: null, priorTurns: [] };
 
-  const priorTurns: PriorTurnContext[] = (turns ?? []).map((t) => {
-    const rep = (t.report ?? {}) as Partial<AdaptiveIntelligenceReport>;
-    return {
-      turnIndex: Number(t.turn_index),
-      userPrompt: String(t.user_prompt),
-      headline: String(rep.headline ?? ""),
-      executiveSummary: String(rep.executiveSummary ?? ""),
-      keyDiscoveries: (rep.keyDiscoveries ?? []).map((d) => d.finding).slice(0, 5),
-      opportunities: (rep.contentOpportunities ?? []).map((o) => o.proposedTopic).slice(0, 5),
-      verifiedSources: Array.isArray(t.verified_sources)
-        ? (t.verified_sources as RelevanceEvaluatedPost[])
-        : [],
-    };
-  });
+  const priorTurns: PriorTurnContext[] = [...(turns ?? [])]
+    .reverse()
+    .map((t) => {
+      const rep = (t.report ?? {}) as Partial<AdaptiveIntelligenceReport>;
+      return {
+        turnIndex: Number(t.turn_index),
+        userPrompt: String(t.user_prompt),
+        headline: String(rep.headline ?? ""),
+        executiveSummary: String(rep.executiveSummary ?? "").slice(0, 420),
+        keyDiscoveries: (rep.keyDiscoveries ?? []).map((d) => d.finding).slice(0, 4),
+        opportunities: (rep.contentOpportunities ?? []).map((o) => o.proposedTopic).slice(0, 4),
+        verifiedSources: Array.isArray(t.verified_sources)
+          ? (t.verified_sources as RelevanceEvaluatedPost[])
+          : [],
+      };
+    });
 
   return {
     session: {
@@ -506,6 +515,9 @@ async function evaluateSemanticRelevance(params: {
   plan: ResearchIntentPlan;
   candidates: CandidateSourcePost[];
   roundNumber: number;
+  userId?: string | null;
+  sessionId?: string | null;
+  agentType?: string | null;
 }): Promise<{
   accepted: RelevanceEvaluatedPost[];
   rejected: RelevanceEvaluatedPost[];
@@ -535,6 +547,10 @@ async function evaluateSemanticRelevance(params: {
 
   const evalRes = await callGrokStructuredJson({
     operation: "intelligence_semantic_relevance_gate",
+    taskType: "relevance_gate",
+    userId: params.userId,
+    sessionId: params.sessionId,
+    agentType: params.agentType,
     schema: RelevanceBatchSchema,
     temperature: 0.05,
     systemPrompt: `You are Legiit Intelligence's strict Semantic Relevance Gate.
@@ -631,15 +647,17 @@ function filterValidUrls(urls: string[] | undefined, validSet: Set<string>): str
 }
 
 /**
- * Executes the full multi-step autonomous Grok social intelligence pipeline:
- * 1. Interpret intent & build strategy (incorporating conversation history & business profile)
- * 2. Reuse verified knowledge from self-expanding Supabase DB
- * 3. Execute multi-query live Grok x_search (parallel bounded queries)
- * 4. Run strict Semantic Relevance Gate (reject irrelevant/tangential before ranking)
- * 5. Automatically refine & execute Round 2 search if results are thin/low-quality
- * 6. Deduplicate, persist verified live findings + creators to Supabase, & queue follow-up leads
+ * Executes the cost-optimized, multi-step autonomous Grok social intelligence pipeline:
+ * 0. Shared Semantic Research Cache lookup ($0.00 instant hit for identical/equivalent prompts)
+ * 1. Interpret intent & build strategy (cached for fresh prompts; compact 3-turn rolling history)
+ * 2. Reuse verified knowledge from self-expanding Supabase DB + Zero-AI deterministic pre-filter
+ *    -> DB-First Sufficiency Gate skips live x_search completely when >=5 fresh, relevant multi-author posts exist
+ * 3. Query Deduplication Ledger + Adaptive 1-Query-First live Grok x_search (maxTurns: 1)
+ * 4. Strict Semantic Relevance Gate (reject irrelevant/tangential before ranking, never re-scoring DB posts)
+ * 5. Early stopping once >=5 relevant sources are verified; automatic Round 2 adaptive refinement if thin/noisy
+ * 6. Deduplicate, persist verified live findings + creators to Supabase, backfill exact provider_usage dedupe metrics
  * 7. Synthesize adaptive structured intelligence report (+ original content if requested)
- * 8. Persist conversational turn & shareable session
+ * 8. Persist conversational turn, shareable session, semantic cache entry, and demand-driven discovery lead
  */
 export async function runAutonomousIntelligenceResearch(params: {
   prompt: string;
@@ -647,15 +665,19 @@ export async function runAutonomousIntelligenceResearch(params: {
   userId?: string | null;
   businessContext?: UserBusinessContext | null;
   forceLiveSearch?: boolean;
+  bypassCache?: boolean;
+  agentType?: string | null;
   /** Optional test/caller override to simulate a weak initial query to verify adaptive refinement */
   initialQueryOverride?: string;
 }): Promise<ResearchTurnResult> {
   const startedAt = Date.now();
   const cleanPrompt = params.prompt.trim().slice(0, 1200);
+  const effectiveAgentType = params.agentType ?? "user_research";
   let totalCostUsd = 0;
   let modelUsed = "grok-4.20-0309-non-reasoning";
+  const db = createServiceRoleClient();
 
-  // Load conversational context if continuing a session
+  // Load conversational context if continuing a session (compact rolling 3-turn window)
   const history = params.sessionId
     ? await loadSessionHistory(params.sessionId)
     : { session: null, priorTurns: [] };
@@ -664,6 +686,149 @@ export async function runAutonomousIntelligenceResearch(params: {
     ...(history.session?.business_context ?? {}),
     ...(params.businessContext ?? {}),
   };
+
+  const { cacheKey, normalizedPrompt, businessContextHash } = computeSemanticCacheKey(
+    cleanPrompt,
+    effectiveBusinessContext
+  );
+
+  // LAYER 1: Shared Semantic Research Cache for fresh non-follow-up queries ($0.00 API cost on hit)
+  if (
+    db &&
+    !history.session &&
+    !params.forceLiveSearch &&
+    !params.bypassCache &&
+    !params.initialQueryOverride
+  ) {
+    try {
+      const nowIso = new Date().toISOString();
+      const { data: cacheEntry } = await db
+        .from("research_semantic_cache")
+        .select("id, turn_id, hit_count")
+        .eq("cache_key", cacheKey)
+        .gt("expires_at", nowIso)
+        .maybeSingle();
+
+      if (cacheEntry?.turn_id) {
+        const { data: cachedTurn } = await db
+          .from("research_turns")
+          .select(
+            "intent_plan, search_rounds, report, verified_sources, content_opportunities, generated_content, discovered_creators, reused_db_count, rejected_irrelevant_count, refined_search_performed, model_used"
+          )
+          .eq("id", cacheEntry.turn_id)
+          .maybeSingle();
+
+        if (cachedTurn?.report) {
+          const cachedReport = cachedTurn.report as AdaptiveIntelligenceReport;
+          const cachedSources = Array.isArray(cachedTurn.verified_sources)
+            ? (cachedTurn.verified_sources as RelevanceEvaluatedPost[])
+            : [];
+          const cachedCreators = Array.isArray(cachedTurn.discovered_creators)
+            ? (cachedTurn.discovered_creators as ResearchTurnResult["discoveredCreators"])
+            : [];
+          const cachedPlan = cachedTurn.intent_plan as ResearchIntentPlan;
+          const cachedRounds = Array.isArray(cachedTurn.search_rounds)
+            ? (cachedTurn.search_rounds as SearchRoundLog[])
+            : [];
+
+          // Clone into an isolated session for this user so subsequent follow-ups never collide across users
+          const newSessionId = crypto.randomUUID();
+          const newShareSlug = buildShareSlug(cachedReport.headline || cleanPrompt);
+          const newTurnId = crypto.randomUUID();
+          const durationMs = Date.now() - startedAt;
+
+          await Promise.all([
+            db
+              .from("research_semantic_cache")
+              .update({
+                hit_count: Number(cacheEntry.hit_count ?? 0) + 1,
+                last_hit_at: nowIso,
+              })
+              .eq("id", cacheEntry.id),
+            db.from("research_sessions").insert({
+              id: newSessionId,
+              user_id: params.userId ?? null,
+              share_slug: newShareSlug,
+              title: cachedReport.headline,
+              initial_objective: cleanPrompt,
+              business_context: effectiveBusinessContext,
+              is_public: true,
+              turn_count: 1,
+              total_verified_sources: cachedSources.length,
+              latest_summary: cachedReport.executiveSummary,
+            }),
+            db.from("provider_usage").insert({
+              provider: "xai_grok",
+              model_name: String(cachedTurn.model_used || modelUsed),
+              endpoint: "/cache/research_semantic_cache",
+              operation: "intelligence_semantic_cache_hit",
+              request_count: 0,
+              records_returned: cachedSources.length,
+              unique_records_ingested: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              cached_tokens: 0,
+              reasoning_tokens: 0,
+              http_status: 200,
+              latency_ms: durationMs,
+              actual_cost_usd: 0,
+              estimated_cost_usd: 0,
+              cost_source: "cached",
+              cache_hit: true,
+              user_id: params.userId ?? null,
+              session_id: newSessionId,
+              agent_type: effectiveAgentType,
+            }),
+          ]);
+
+          await db.from("research_turns").insert({
+            id: newTurnId,
+            session_id: newSessionId,
+            turn_index: 1,
+            user_prompt: cleanPrompt,
+            intent_plan: cachedPlan,
+            search_rounds: cachedRounds,
+            report: cachedReport,
+            verified_sources: cachedSources,
+            content_opportunities: cachedTurn.content_opportunities ?? [],
+            generated_content: cachedTurn.generated_content ?? [],
+            discovered_creators: cachedCreators,
+            reused_db_count: cachedSources.length,
+            live_fetched_count: 0,
+            rejected_irrelevant_count: Number(cachedTurn.rejected_irrelevant_count ?? 0),
+            refined_search_performed: Boolean(cachedTurn.refined_search_performed),
+            model_used: String(cachedTurn.model_used || modelUsed),
+            xai_cost_usd: 0,
+            duration_ms: durationMs,
+          });
+
+          return {
+            sessionId: newSessionId,
+            shareSlug: newShareSlug,
+            turnId: newTurnId,
+            turnIndex: 1,
+            userPrompt: cleanPrompt,
+            intentPlan: cachedPlan,
+            searchRounds: cachedRounds,
+            report: cachedReport,
+            verifiedSources: cachedSources,
+            discoveredCreators: cachedCreators,
+            reusedDbCount: cachedSources.length,
+            liveFetchedCount: 0,
+            rejectedIrrelevantCount: Number(cachedTurn.rejected_irrelevant_count ?? 0),
+            refinedSearchPerformed: Boolean(cachedTurn.refined_search_performed),
+            modelUsed: String(cachedTurn.model_used || modelUsed),
+            xaiCostUsd: 0,
+            durationMs,
+            createdAt: nowIso,
+            servedFromCache: true,
+          };
+        }
+      }
+    } catch {
+      // Cache lookup failures must never block live research
+    }
+  }
 
   const priorContextBlock =
     history.priorTurns.length > 0
@@ -686,16 +851,28 @@ Niche Interests: ${effectiveBusinessContext.nicheInterests ?? "Not specified"}
 Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specified"}`
       : "None provided.";
 
-  // STEP 1: Interpret user intent & develop research strategy
+  // STEP 1: Interpret user intent & develop research strategy (cached for identical fresh prompts)
   const planRes = await callGrokStructuredJson({
     operation: "intelligence_plan_intent",
+    taskType: "intent_plan",
+    userId: params.userId,
+    sessionId: history.session?.id ?? null,
+    agentType: effectiveAgentType,
+    cacheKey:
+      !history.session && !params.initialQueryOverride
+        ? {
+            contentHash: cacheKey,
+            promptVersion: "intent-plan-v2",
+            taskType: "research_filter",
+          }
+        : undefined,
     schema: IntentPlanSchema,
     temperature: 0.15,
     systemPrompt: `You are the Autonomous Research Planner for Legiit Intelligence.
 Analyze the user's natural-language question, conversation history, and business context to produce a surgical research strategy for English X content via Grok x_search.
 RULES:
 - Never require the user to specify hashtags, competitors, or creators.
-- Craft 2 distinct, domain-accurate initialQueries that avoid ambiguity (e.g. for "SEO", use explicit terms like "search engine optimization Google rankings organic traffic" and "technical SEO AEO traffic case study" rather than bare "SEO").
+- Craft 2 distinct, domain-accurate initialQueries ranked sharpest-first that avoid ambiguity (e.g. for "SEO", put the highest-signal query first like "search engine optimization Google rankings organic traffic" and a complementary backup second like "technical SEO AEO traffic case study").
 - Set strictInclusionCriteria and explicitExclusionCriteria to prevent off-topic/hashtag-spam/unrelated niches.
 - If this is a follow-up asking purely to adapt/write original posts from prior findings already in the session (e.g. "Give me 10 Facebook posts based on this research"), set needsFreshLiveSearch=false and set requestedOriginalContentCount & requestedTargetPlatform accordingly.
 - If this is a new topic, asks to investigate a specific topic further, or asks for more/smaller creators, set needsFreshLiveSearch=true.
@@ -725,15 +902,19 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
     }
   }
 
-  // STEP 2: Check self-expanding Supabase DB for relevant existing verified knowledge
-  const dbCandidates = await fetchExistingDatabaseCandidates(
+  // STEP 2: Check self-expanding Supabase DB for relevant existing verified knowledge + Zero-AI pre-filter
+  const rawDbCandidates = await fetchExistingDatabaseCandidates(
     plan.dbSearchKeywords.length > 0 ? plan.dbSearchKeywords : [plan.coreSubject]
   );
+  const preFilteredDb = deterministicPreFilterCandidates(rawDbCandidates);
+  const dbCandidates = preFilteredDb.kept;
 
   const searchRounds: SearchRoundLog[] = [];
   const allLivePostsToPersist: NormalizedPost[] = [];
   const allLiveProfilesToPersist: NormalizedProfile[] = [];
   const candidateMap = new Map<string, CandidateSourcePost>();
+  const alreadyEvaluatedIds = new Set<string>();
+  const liveUsageRowIds: string[] = [];
 
   for (const c of dbCandidates) {
     candidateMap.set(c.externalId, c);
@@ -741,11 +922,46 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
 
   let liveFetchedCount = 0;
   let acceptedSources: RelevanceEvaluatedPost[] = [];
-  let rejectedIrrelevantCount = 0;
+  let rejectedIrrelevantCount = preFilteredDb.droppedNoiseCount;
   let refinedSearchPerformed = false;
 
-  // STEP 3–5: Multi-Query Live Grok x_search + Strict Relevance Gate + Adaptive Refinement
-  if (plan.needsFreshLiveSearch || priorSourcesMap.size === 0) {
+  // LAYER 2: Database-First Sufficiency Gate — reuse fresh, verified DB evidence before spending on x_search
+  const freshnessWindowHours = resolveCacheTtlHours(cleanPrompt, plan.objectiveType) <= 6 ? 72 : 168;
+  const freshDbCandidates = dbCandidates.filter((c) =>
+    isCandidateFresh(c.publishedAt, freshnessWindowHours)
+  );
+  let dbShortCircuited = false;
+
+  if (
+    (plan.needsFreshLiveSearch || priorSourcesMap.size === 0) &&
+    !params.forceLiveSearch &&
+    !params.initialQueryOverride &&
+    freshDbCandidates.length >= 6
+  ) {
+    const evalDbFirst = await evaluateSemanticRelevance({
+      userPrompt: cleanPrompt,
+      plan,
+      candidates: freshDbCandidates,
+      roundNumber: 1,
+      userId: params.userId,
+      sessionId: history.session?.id ?? null,
+      agentType: effectiveAgentType,
+    });
+    totalCostUsd += evalDbFirst.costUsd;
+    acceptedSources = evalDbFirst.accepted;
+    rejectedIrrelevantCount += evalDbFirst.rejected.length;
+    for (const c of freshDbCandidates) alreadyEvaluatedIds.add(c.externalId);
+
+    const distinctDbAuthors = new Set(
+      evalDbFirst.accepted.map((a) => a.authorUsername.toLowerCase())
+    );
+    if (evalDbFirst.accepted.length >= 5 && distinctDbAuthors.size >= 4) {
+      dbShortCircuited = true;
+    }
+  }
+
+  // LAYER 3 & 4: Query Dedupe Ledger + Adaptive 1-Query-First Live Grok x_search + Strict Relevance Gate
+  if ((plan.needsFreshLiveSearch || priorSourcesMap.size === 0) && !dbShortCircuited) {
     let collectionAllowed = true;
     try {
       await assertCollectionAllowed();
@@ -755,159 +971,227 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
 
     if (collectionAllowed) {
       const provider = getSocialDataProvider("x");
-      const queriesRound1 = plan.initialQueries.slice(0, 2);
 
-      // Run initial targeted x_search queries in parallel with maxTurns: 1 for fast ~10s wall-clock latency
-      const round1Results = await Promise.all(
-        queriesRound1.map(async (q) => {
-          try {
-            const res = await provider.searchPosts(q, { maxResults: 6, maxTurns: 1 });
-            await recordProviderUsage(res.usage, { uniqueRecordsIngested: 0 });
-            return { query: q, res, error: null as string | null };
-          } catch (err) {
-            return {
-              query: q,
-              res: null,
-              error: err instanceof Error ? err.message : "x_search failed",
-            };
+      // Check query_dedupe_ledger to avoid re-running identical live X searches within cooldown window
+      const executeDedupedLiveSearch = async (
+        queryText: string,
+        purpose: "initial" | "refinement",
+        round: number,
+        allowCooldownBypass: boolean
+      ): Promise<{
+        fetchedCount: number;
+        newCandidates: CandidateSourcePost[];
+        costUsd: number;
+        skippedByCooldown: boolean;
+      }> => {
+        const normalizedQ = normalizeQueryForDedupe(queryText);
+        const queryHash = hashNormalizedQuery(queryText);
+
+        if (db && !allowCooldownBypass) {
+          const { data: ledgerRow } = await db
+            .from("query_dedupe_ledger")
+            .select("cooldown_until")
+            .eq("query_hash", queryHash)
+            .maybeSingle();
+
+          if (ledgerRow && new Date(String(ledgerRow.cooldown_until)).getTime() > Date.now()) {
+            return { fetchedCount: 0, newCandidates: [], costUsd: 0, skippedByCooldown: true };
           }
-        })
-      );
-
-      for (const r of round1Results) {
-        if (!r.res) continue;
-        totalCostUsd += r.res.usage.estimatedCostUsd;
-        liveFetchedCount += r.res.posts.length;
-        const profMap = new Map(r.res.profiles.map((p) => [p.externalId, p]));
-        for (const p of r.res.profiles) allLiveProfilesToPersist.push(p);
-        for (const post of r.res.posts) {
-          allLivePostsToPersist.push(post);
-          candidateMap.set(post.externalId, normalizedPostToCandidate(post, profMap, r.query));
         }
-        searchRounds.push({
-          round: 1,
-          query: r.query,
-          purpose: "initial",
-          fetchedCount: r.res.posts.length,
-          acceptedCount: 0,
-          rejectedCount: 0,
-          costUsd: r.res.usage.estimatedCostUsd,
+
+        const res = await provider.searchPosts(queryText, { maxResults: 8, maxTurns: 1 });
+        const usageId = await recordProviderUsage(res.usage, {
+          uniqueRecordsIngested: 0,
+          userId: params.userId,
+          sessionId: history.session?.id ?? null,
+          agentType: effectiveAgentType,
         });
+        if (usageId) liveUsageRowIds.push(usageId);
+
+        totalCostUsd += res.usage.estimatedCostUsd;
+        liveFetchedCount += res.posts.length;
+
+        const profMap = new Map(res.profiles.map((p) => [p.externalId, p]));
+        for (const p of res.profiles) allLiveProfilesToPersist.push(p);
+
+        const rawNewCandidates: CandidateSourcePost[] = [];
+        for (const post of res.posts) {
+          allLivePostsToPersist.push(post);
+          if (!candidateMap.has(post.externalId)) {
+            const cand = normalizedPostToCandidate(post, profMap, queryText);
+            candidateMap.set(post.externalId, cand);
+            rawNewCandidates.push(cand);
+          }
+        }
+
+        // Zero-AI deterministic pre-filter on freshly fetched posts before spending relevance-gate tokens
+        const preFiltered = deterministicPreFilterCandidates(rawNewCandidates);
+        rejectedIrrelevantCount += preFiltered.droppedNoiseCount;
+
+        if (db) {
+          const cooldownHours = res.posts.length > 0 ? 6 : 12;
+          await db.from("query_dedupe_ledger").upsert(
+            {
+              query_hash: queryHash,
+              normalized_query: normalizedQ,
+              last_executed_at: new Date().toISOString(),
+              executions_count: 1,
+              last_posts_fetched: res.posts.length,
+              last_unique_ingested: rawNewCandidates.length,
+              last_cost_usd: res.usage.estimatedCostUsd,
+              cooldown_until: new Date(Date.now() + cooldownHours * 3_600_000).toISOString(),
+            },
+            { onConflict: "query_hash" }
+          );
+        }
+
+        searchRounds.push({
+          round,
+          query: queryText,
+          purpose,
+          fetchedCount: res.posts.length,
+          acceptedCount: 0,
+          rejectedCount: preFiltered.droppedNoiseCount,
+          costUsd: res.usage.estimatedCostUsd,
+        });
+
+        return {
+          fetchedCount: res.posts.length,
+          newCandidates: preFiltered.kept,
+          costUsd: res.usage.estimatedCostUsd,
+          skippedByCooldown: false,
+        };
+      };
+
+      // Adaptive Depth Round 1: Start with ONE sharp targeted x_search query instead of 2 parallel calls
+      const primaryQuery = plan.initialQueries[0] ?? plan.coreSubject;
+      let round1ExecutedQuery = primaryQuery;
+      let round1NewCandidates: CandidateSourcePost[] = [];
+
+      try {
+        const r1 = await executeDedupedLiveSearch(
+          primaryQuery,
+          "initial",
+          1,
+          Boolean(params.forceLiveSearch || params.initialQueryOverride)
+        );
+        if (r1.skippedByCooldown && plan.initialQueries[1]) {
+          // Primary was freshly fetched recently; try the distinct complementary query instead
+          round1ExecutedQuery = plan.initialQueries[1];
+          const r1Alt = await executeDedupedLiveSearch(
+            round1ExecutedQuery,
+            "initial",
+            1,
+            Boolean(params.forceLiveSearch)
+          );
+          round1NewCandidates = r1Alt.newCandidates;
+        } else {
+          round1NewCandidates = r1.newCandidates;
+        }
+      } catch {
+        // Proceed gracefully with any DB candidates
       }
 
-      // STEP 4: Non-negotiable Semantic Relevance Gate on all Round 1 + DB candidates
+      // Evaluate ONLY candidates that have not already passed through the Semantic Relevance Gate
+      const unevaluatedCandidates = Array.from(candidateMap.values()).filter(
+        (c) => !alreadyEvaluatedIds.has(c.externalId)
+      );
+      const batchToEvaluate =
+        unevaluatedCandidates.length > 0 ? unevaluatedCandidates : round1NewCandidates;
+
       const eval1 = await evaluateSemanticRelevance({
         userPrompt: cleanPrompt,
         plan,
-        candidates: Array.from(candidateMap.values()),
+        candidates: batchToEvaluate,
         roundNumber: 1,
+        userId: params.userId,
+        sessionId: history.session?.id ?? null,
+        agentType: effectiveAgentType,
       });
       totalCostUsd += eval1.costUsd;
-      acceptedSources = eval1.accepted;
+      for (const c of batchToEvaluate) alreadyEvaluatedIds.add(c.externalId);
+      acceptedSources = [...acceptedSources, ...eval1.accepted];
       rejectedIrrelevantCount += eval1.rejected.length;
 
       // Attribute accepted/rejected counts back to Round 1 logs
       for (const log of searchRounds) {
-        log.acceptedCount = eval1.accepted.filter((p) => p.queryOrigin === log.query).length;
-        log.rejectedCount = eval1.rejected.filter((p) => p.queryOrigin === log.query).length;
+        log.acceptedCount += eval1.accepted.filter((p) => p.queryOrigin === log.query).length;
+        log.rejectedCount += eval1.rejected.filter((p) => p.queryOrigin === log.query).length;
       }
 
-      // STEP 5: Adaptive Refinement Round when initial results are thin or low quality (bounded to fit 60s serverless window)
+      // STEP 5: Early-Stopping Gate — ONLY refine in Round 2 if accepted evidence is genuinely thin (<5) or noisy
       const elapsedSoFar = Date.now() - startedAt;
       const needsRefinement =
-        elapsedSoFar < 28_000 &&
+        elapsedSoFar < 30_000 &&
         (acceptedSources.length < 5 ||
-          (acceptedSources.length < 7 &&
-            eval1.shouldRefineSearch &&
-            Boolean(eval1.refinedQuery)) ||
+          (Boolean(params.initialQueryOverride) && acceptedSources.length < 7) ||
           (acceptedSources.length < 6 && eval1.rejected.length > acceptedSources.length));
 
       if (needsRefinement) {
+        const secondaryPlanQuery = plan.initialQueries[1];
         const refinedQuery =
           eval1.refinedQuery &&
-          !queriesRound1.some((q) => q.toLowerCase() === eval1.refinedQuery.toLowerCase())
+          eval1.refinedQuery.toLowerCase() !== round1ExecutedQuery.toLowerCase()
             ? eval1.refinedQuery
-            : plan.preferUnknownCreators
-              ? `${plan.coreSubject} breakdown case study lessons thread indie`
-              : `${plan.coreSubject} ${plan.subtopics[0] ?? "strategy"} real experience results`;
+            : secondaryPlanQuery &&
+                secondaryPlanQuery.toLowerCase() !== round1ExecutedQuery.toLowerCase()
+              ? secondaryPlanQuery
+              : plan.preferUnknownCreators
+                ? `${plan.coreSubject} breakdown case study lessons thread indie`
+                : `${plan.coreSubject} ${plan.subtopics[0] ?? "strategy"} real experience results`;
 
         const refinementReason =
           eval1.refinementReason ||
-          `Initial round yielded only ${acceptedSources.length} high-relevance posts (${eval1.rejected.length} rejected); refining query for stronger signal.`;
+          `Initial round yielded only ${acceptedSources.length} high-relevance posts (${eval1.rejected.length} rejected); executing adaptive refinement query.`;
 
         try {
-          const refinedRes = await provider.searchPosts(refinedQuery, {
-            maxResults: 6,
-            maxTurns: 1,
-          });
-          await recordProviderUsage(refinedRes.usage, { uniqueRecordsIngested: 0 });
-          totalCostUsd += refinedRes.usage.estimatedCostUsd;
-          liveFetchedCount += refinedRes.posts.length;
+          const r2 = await executeDedupedLiveSearch(refinedQuery, "refinement", 2, true);
           refinedSearchPerformed = true;
 
-          const profMap2 = new Map(refinedRes.profiles.map((p) => [p.externalId, p]));
-          for (const p of refinedRes.profiles) allLiveProfilesToPersist.push(p);
-
-          const newCandidatesRound2: CandidateSourcePost[] = [];
-          for (const post of refinedRes.posts) {
-            allLivePostsToPersist.push(post);
-            if (!candidateMap.has(post.externalId)) {
-              const cand = normalizedPostToCandidate(post, profMap2, refinedQuery);
-              candidateMap.set(post.externalId, cand);
-              newCandidatesRound2.push(cand);
-            }
+          const round2Log = searchRounds[searchRounds.length - 1];
+          if (round2Log && round2Log.round === 2) {
+            round2Log.refinementReason = refinementReason;
           }
 
-          if (newCandidatesRound2.length > 0) {
+          if (r2.newCandidates.length > 0) {
             const eval2 = await evaluateSemanticRelevance({
               userPrompt: cleanPrompt,
               plan,
-              candidates: newCandidatesRound2,
+              candidates: r2.newCandidates,
               roundNumber: 2,
+              userId: params.userId,
+              sessionId: history.session?.id ?? null,
+              agentType: effectiveAgentType,
             });
             totalCostUsd += eval2.costUsd;
             acceptedSources = [...acceptedSources, ...eval2.accepted];
             rejectedIrrelevantCount += eval2.rejected.length;
 
-            searchRounds.push({
-              round: 2,
-              query: refinedQuery,
-              purpose: "refinement",
-              fetchedCount: refinedRes.posts.length,
-              acceptedCount: eval2.accepted.length,
-              rejectedCount: eval2.rejected.length,
-              refinementReason,
-              costUsd: refinedRes.usage.estimatedCostUsd,
-            });
-          } else {
-            searchRounds.push({
-              round: 2,
-              query: refinedQuery,
-              purpose: "refinement",
-              fetchedCount: refinedRes.posts.length,
-              acceptedCount: 0,
-              rejectedCount: 0,
-              refinementReason,
-              costUsd: refinedRes.usage.estimatedCostUsd,
-            });
+            if (round2Log && round2Log.round === 2) {
+              round2Log.acceptedCount = eval2.accepted.length;
+              round2Log.rejectedCount += eval2.rejected.length;
+            }
           }
         } catch {
           // Proceed gracefully with Round 1 verified sources
         }
       }
-    } else if (candidateMap.size > 0) {
+    } else if (candidateMap.size > 0 && acceptedSources.length === 0) {
       // Collection paused: still run relevance gate over existing DB knowledge
       const evalDb = await evaluateSemanticRelevance({
         userPrompt: cleanPrompt,
         plan,
         candidates: Array.from(candidateMap.values()),
         roundNumber: 1,
+        userId: params.userId,
+        sessionId: history.session?.id ?? null,
+        agentType: effectiveAgentType,
       });
       totalCostUsd += evalDb.costUsd;
       acceptedSources = evalDb.accepted;
       rejectedIrrelevantCount += evalDb.rejected.length;
     }
-  } else {
+  } else if (!dbShortCircuited) {
     // Pure conversational follow-up reusing prior verified session sources
     acceptedSources = Array.from(priorSourcesMap.values());
   }
@@ -930,6 +1214,12 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
 
   const reusedDbCount = rankedSources.filter((s) => s.origin === "database_reused").length;
 
+  // Pre-assign session ID so all synthesis & telemetry rows share exact session attribution
+  let sessionId: string = history.session?.id ?? crypto.randomUUID();
+  let shareSlug: string = history.session?.share_slug ?? "";
+  const turnIndex = (history.session?.turn_count ?? 0) + 1;
+  let turnId: string = crypto.randomUUID();
+
   // STEP 6 + STEP 7 IN PARALLEL: Persist verified live findings to Supabase while synthesizing the adaptive report
   const validUrlSet = new Set(rankedSources.map((s) => s.canonicalUrl));
   const verifiedSourceBlocks =
@@ -942,8 +1232,14 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
           .join("\n")
       : "No verified posts passed the strict semantic relevance gate for this query.";
 
-  const persistPromise = (async (): Promise<Set<string>> => {
-    if (allLivePostsToPersist.length === 0) return new Set<string>();
+  const persistPromise = (async (): Promise<{
+    newAuthorIds: Set<string>;
+    uniqueNewPosts: number;
+    duplicatePostsUpdated: number;
+  }> => {
+    if (allLivePostsToPersist.length === 0) {
+      return { newAuthorIds: new Set<string>(), uniqueNewPosts: 0, duplicatePostsUpdated: 0 };
+    }
     try {
       const dedupPosts = Array.from(
         new Map(allLivePostsToPersist.map((p) => [p.externalId, p])).values()
@@ -955,16 +1251,24 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
         profiles: dedupProfiles,
         posts: dedupPosts,
       });
-      return new Set(ingested.discoveredAuthorExternalIds);
+      return {
+        newAuthorIds: new Set(ingested.discoveredAuthorExternalIds),
+        uniqueNewPosts: ingested.uniqueNewPosts,
+        duplicatePostsUpdated: ingested.duplicatePostsUpdated,
+      };
     } catch {
-      return new Set<string>();
+      return { newAuthorIds: new Set<string>(), uniqueNewPosts: 0, duplicatePostsUpdated: 0 };
     }
   })();
 
-  const [newAuthorIds, reportRes] = await Promise.all([
+  const [persistOutcome, reportRes] = await Promise.all([
     persistPromise,
     callGrokStructuredJson({
       operation: "intelligence_synthesize_report",
+      taskType: "report_synthesis",
+      userId: params.userId,
+      sessionId: history.session?.id ?? null,
+      agentType: effectiveAgentType,
       schema: ReportSchema,
       temperature: 0.25,
       systemPrompt: `You are Legiit Intelligence, an autonomous AI social media intelligence analyst powered by Grok.
@@ -985,7 +1289,7 @@ Return strict JSON matching the report schema: {headline, executiveSummary, fact
       userPrompt: `User Question: ${cleanPrompt}
 Research Objective: ${plan.objectiveType} (${plan.coreSubject})
 Strategy Executed: ${plan.strategySummary}
-Search Rounds Completed: ${searchRounds.length} (Refined search performed: ${refinedSearchPerformed}; Irrelevant posts filtered out: ${rejectedIrrelevantCount})
+Search Rounds Completed: ${searchRounds.length} (DB sufficiency short-circuit: ${dbShortCircuited}; Refined search performed: ${refinedSearchPerformed}; Irrelevant/noise posts filtered out: ${rejectedIrrelevantCount})
 
 User Business Context:
 ${bizContextBlock}
@@ -997,6 +1301,8 @@ Relevance-Verified Public X Sources (${rankedSources.length}):
 ${verifiedSourceBlocks}`,
     }),
   ]);
+
+  const { newAuthorIds, uniqueNewPosts, duplicatePostsUpdated } = persistOutcome;
 
   const creatorMap = new Map<
     string,
@@ -1031,7 +1337,7 @@ ${verifiedSourceBlocks}`,
     supportingSourceUrls: filterValidUrls(o.supportingSourceUrls, validUrlSet),
   }));
 
-  // Optional Step 7b: If user explicitly requested original posts/scripts (e.g. "Give me 10 original Facebook posts"), generate them now!
+  // Optional Step 7b: If user explicitly requested original posts/scripts (e.g. "Give me 10 original Facebook posts"), generate them now
   let generatedContent: GeneratedContentPiece[] = [];
   if (plan.requestedOriginalContentCount > 0 && rankedSources.length > 0) {
     const gen = await generateOriginalContentFromResearch({
@@ -1046,6 +1352,9 @@ ${verifiedSourceBlocks}`,
       businessContext: effectiveBusinessContext,
       verifiedSources: rankedSources,
       researchSummary: rawRep.executiveSummary,
+      userId: params.userId,
+      sessionId: history.session?.id ?? null,
+      agentType: effectiveAgentType,
     });
     generatedContent = gen.pieces;
     totalCostUsd += gen.costUsd;
@@ -1139,27 +1448,10 @@ ${verifiedSourceBlocks}`,
     futureResearchLeads: rawRep.futureResearchLeads ?? [],
   };
 
-  // Queue up to 2 autonomous background follow-up leads for future database expansion
-  const db = createServiceRoleClient();
-  if (db && report.futureResearchLeads.length > 0) {
-    for (const lead of report.futureResearchLeads.slice(0, 2)) {
-      const dedupeKey = `lead:${lead.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60)}:${new Date().toISOString().slice(0, 10)}`;
-      void db.from("jobs").insert({
-        job_type: "agent_follow_up_lead",
-        dedupe_key: dedupeKey,
-        priority: 35,
-        payload: { lead_topic: lead, parent_subject: plan.coreSubject },
-      });
-    }
-  }
-
-  // STEP 8: Persist persistent session & conversational turn
+  // STEP 8: Persist session, conversational turn, demand-driven lead, semantic cache, and exact dedupe telemetry
   const durationMs = Date.now() - startedAt;
   const nowIso = new Date().toISOString();
-  let sessionId: string = history.session?.id ?? crypto.randomUUID();
-  let shareSlug: string = history.session?.share_slug ?? buildShareSlug(report.headline);
-  const turnIndex = (history.session?.turn_count ?? 0) + 1;
-  let turnId: string = crypto.randomUUID();
+  shareSlug = shareSlug || buildShareSlug(report.headline);
 
   if (db) {
     if (!history.session) {
@@ -1189,8 +1481,7 @@ ${verifiedSourceBlocks}`,
         .from("research_sessions")
         .update({
           turn_count: turnIndex,
-          total_verified_sources:
-            Math.max(rankedSources.length, priorSourcesMap.size),
+          total_verified_sources: Math.max(rankedSources.length, priorSourcesMap.size),
           latest_summary: report.executiveSummary,
           business_context: effectiveBusinessContext,
           updated_at: nowIso,
@@ -1226,6 +1517,87 @@ ${verifiedSourceBlocks}`,
     if (createdTurn?.id) {
       turnId = String(createdTurn.id);
     }
+
+    // Backfill exact unique/duplicate ingestion counts & session_id onto the primary live search telemetry row
+    const postPersistTasks: Promise<unknown>[] = [];
+    if (liveUsageRowIds.length > 0) {
+      const primaryUsageId = liveUsageRowIds[0]!;
+      postPersistTasks.push(
+        Promise.resolve(
+          db
+            .from("provider_usage")
+            .update({
+              unique_records_ingested: uniqueNewPosts,
+              duplicate_records_skipped: duplicatePostsUpdated,
+              session_id: sessionId,
+            })
+            .eq("id", primaryUsageId)
+        )
+      );
+      if (liveUsageRowIds.length > 1) {
+        postPersistTasks.push(
+          Promise.resolve(
+            db
+              .from("provider_usage")
+              .update({ session_id: sessionId })
+              .in("id", liveUsageRowIds.slice(1))
+          )
+        );
+      }
+    }
+
+    // Store high-quality fresh reports in shared research_semantic_cache so subsequent users get instant $0.00 hits
+    if (!history.session && !params.initialQueryOverride && rankedSources.length >= 3) {
+      const ttlHours = resolveCacheTtlHours(cleanPrompt, plan.objectiveType);
+      postPersistTasks.push(
+        Promise.resolve(
+          db.from("research_semantic_cache").upsert(
+            {
+              cache_key: cacheKey,
+              normalized_prompt: normalizedPrompt,
+              core_subject: plan.coreSubject || cleanPrompt.slice(0, 120),
+              business_context_hash: businessContextHash,
+              session_id: sessionId,
+              turn_id: turnId,
+              verified_sources_count: rankedSources.length,
+              expires_at: new Date(Date.now() + ttlHours * 3_600_000).toISOString(),
+            },
+            { onConflict: "cache_key" }
+          )
+        )
+      );
+    }
+
+    // Record up to 1 demand-driven follow-up lead into discovery_queries (`user_search_gap`)
+    // so bounded background discovery prioritizes actual user demand without spawning unbounded jobs
+    if (report.futureResearchLeads.length > 0 && effectiveAgentType === "user_research") {
+      const topLead = report.futureResearchLeads[0]!.trim().slice(0, 120);
+      if (topLead.length >= 8) {
+        postPersistTasks.push(
+          (async () => {
+            const { data: platform } = await db
+              .from("platforms")
+              .select("id")
+              .eq("slug", "x")
+              .maybeSingle();
+            if (platform?.id) {
+              await db.from("discovery_queries").upsert(
+                {
+                  platform_id: platform.id,
+                  query_text: topLead,
+                  query_variant_type: "user_search_gap",
+                  status: "active",
+                  is_exploration_slot: false,
+                },
+                { onConflict: "platform_id,query_text", ignoreDuplicates: true }
+              );
+            }
+          })()
+        );
+      }
+    }
+
+    await Promise.allSettled(postPersistTasks);
   }
 
   return {
@@ -1247,5 +1619,6 @@ ${verifiedSourceBlocks}`,
     xaiCostUsd: Number(totalCostUsd.toFixed(6)),
     durationMs,
     createdAt: nowIso,
+    servedFromCache: false,
   };
 }

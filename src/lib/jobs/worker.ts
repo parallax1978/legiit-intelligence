@@ -188,15 +188,41 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
     case "discovery_search": {
       await assertCollectionAllowed();
       const provider = getSocialDataProvider("x");
-      const queryText = String(job.payload.query_text ?? "");
+      const queryText = String(job.payload.query_text ?? "").trim();
       const discoveryQueryId = job.payload.discovery_query_id as string | undefined;
       const topicId = (job.payload.topic_id as string | null) ?? null;
       const sinceId = job.payload.since_id as string | undefined;
-      const maxResults = Number(job.payload.max_results ?? 50);
+      const maxResults = Math.max(5, Math.min(Number(job.payload.max_results ?? 8), 12));
+
+      if (!queryText) return { skipped: true, reason: "Empty discovery query" };
+
+      const normalizedQuery = queryText
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const queryHash = crypto.createHash("sha256").update(normalizedQuery).digest("hex");
+
+      // Check query_dedupe_ledger to prevent repeating identical X searches within freshness window
+      const { data: ledgerRow } = await db
+        .from("query_dedupe_ledger")
+        .select("cooldown_until, executions_count")
+        .eq("query_hash", queryHash)
+        .maybeSingle();
+
+      if (ledgerRow && new Date(String(ledgerRow.cooldown_until)).getTime() > Date.now()) {
+        return {
+          skipped: true,
+          reason: "query_cooldown_active",
+          queryText,
+          cooldownUntil: ledgerRow.cooldown_until,
+        };
+      }
 
       const searchRes = await provider.searchPosts(queryText, {
         maxResults,
         sinceId,
+        maxTurns: 1,
       });
 
       const ingested = await ingestNormalizedBatch({
@@ -207,10 +233,28 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
       await recordProviderUsage(searchRes.usage, {
         uniqueRecordsIngested: ingested.uniqueNewPosts,
+        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
         jobId: job.id,
+        agentType: "background_discovery",
       });
 
-      // Update discovery query yield & next schedule window
+      // Record execution in query_dedupe_ledger (longer cooldown if yield was zero)
+      const cooldownHours = ingested.uniqueNewPosts > 0 ? 6 : 18;
+      await db.from("query_dedupe_ledger").upsert(
+        {
+          query_hash: queryHash,
+          normalized_query: normalizedQuery,
+          last_executed_at: new Date().toISOString(),
+          executions_count: Number(ledgerRow?.executions_count ?? 0) + 1,
+          last_posts_fetched: searchRes.posts.length,
+          last_unique_ingested: ingested.uniqueNewPosts,
+          last_cost_usd: searchRes.usage.estimatedCostUsd,
+          cooldown_until: new Date(Date.now() + cooldownHours * 3_600_000).toISOString(),
+        },
+        { onConflict: "query_hash" }
+      );
+
+      // Update discovery query yield & next schedule window (minimum 6h, up to 24h for low yield)
       if (discoveryQueryId) {
         const { data: existingDq } = await db
           .from("discovery_queries")
@@ -226,7 +270,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
           Number(existingDq?.total_duplicates ?? 0) + ingested.duplicatePostsUpdated;
         const yieldScore = totalFetched > 0 ? Number((totalUnique / totalFetched).toFixed(4)) : 0.25;
         const dupRate = totalFetched > 0 ? Number((totalDups / totalFetched).toFixed(4)) : 0;
-        const nextDelayHours = yieldScore >= 0.6 ? 2 : yieldScore >= 0.3 ? 6 : 18;
+        const nextDelayHours = yieldScore >= 0.6 ? 6 : yieldScore >= 0.3 ? 12 : 24;
 
         await db
           .from("discovery_queries")
@@ -248,15 +292,8 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
           .eq("id", discoveryQueryId);
       }
 
-      // Enqueue representative timeline fetches for newly discovered authors (bounded to 3 per batch)
-      for (const externalUserId of ingested.discoveredAuthorExternalIds.slice(0, 3)) {
-        await db.from("jobs").insert({
-          job_type: "author_timeline",
-          dedupe_key: `timeline:${externalUserId}:${new Date().toISOString().slice(0, 10)}`,
-          priority: 45,
-          payload: { external_user_id: externalUserId, max_results: 25 },
-        });
-      }
+      // Cost Optimization: Do NOT auto-spawn unrequested author_timeline jobs for random authors;
+      // creator timelines are now fetched on-demand via Profile Grader or explicit Creator Requests.
 
       return {
         fetched: searchRes.posts.length,
@@ -290,6 +327,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         await recordProviderUsage(lookup.usage, {
           uniqueRecordsIngested: lookup.profile ? 1 : 0,
           jobId: job.id,
+          agentType: "background_creator_timeline",
         });
         if (lookup.profile && !lookup.profile.isProtected) {
           enrichedProfiles.push(lookup.profile);
@@ -308,7 +346,9 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
       await recordProviderUsage(timeline.usage, {
         uniqueRecordsIngested: ingested.uniqueNewPosts,
+        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
         jobId: job.id,
+        agentType: "background_creator_timeline",
       });
 
       return {
@@ -322,7 +362,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       await assertCollectionAllowed();
       const provider = getSocialDataProvider("x");
       const ids = Array.isArray(job.payload.external_post_ids)
-        ? (job.payload.external_post_ids as string[]).slice(0, 100)
+        ? (job.payload.external_post_ids as string[]).slice(0, 6)
         : [];
       if (ids.length === 0) return { skipped: true };
 
@@ -334,7 +374,9 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
 
       await recordProviderUsage(batch.usage, {
         uniqueRecordsIngested: ingested.uniqueNewPosts,
+        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
         jobId: job.id,
+        agentType: "background_metrics_refresh",
       });
 
       // Automatically propagate tombstones for any posts reported deleted/protected
@@ -369,6 +411,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       await recordProviderUsage(lookup.usage, {
         uniqueRecordsIngested: lookup.profile ? 1 : 0,
         jobId: job.id,
+        agentType: "user_creator_request",
       });
 
       if (!lookup.profile) {
@@ -388,7 +431,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       }
 
       const timeline = await provider.getUserTimeline(lookup.profile.externalId, {
-        maxResults: 12,
+        maxResults: 10,
       });
       const ingested = await ingestNormalizedBatch({
         profiles: [lookup.profile],
@@ -396,7 +439,9 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       });
       await recordProviderUsage(timeline.usage, {
         uniqueRecordsIngested: ingested.uniqueNewPosts,
+        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
         jobId: job.id,
+        agentType: "user_creator_request",
       });
 
       const { data: profRow } = await db
@@ -484,7 +529,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         .select("external_id")
         .eq("deletion_state", "active")
         .order("updated_at", { ascending: true })
-        .limit(50);
+        .limit(6);
 
       if (!samplePosts || samplePosts.length === 0) {
         return { checked: 0, tombstoned: 0 };
@@ -493,7 +538,10 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       const batch = await provider.batchLookupPosts(
         samplePosts.map((p) => String(p.external_id))
       );
-      await recordProviderUsage(batch.usage, { jobId: job.id });
+      await recordProviderUsage(batch.usage, {
+        jobId: job.id,
+        agentType: "background_compliance",
+      });
 
       let tombstoned = 0;
       for (const missing of batch.unavailablePostIds) {
@@ -563,16 +611,48 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       await assertCollectionAllowed();
       const leadTopic = String(job.payload.lead_topic ?? "").trim();
       if (!leadTopic) return { skipped: true };
+
+      const normalizedLead = leadTopic
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const leadHash = crypto.createHash("sha256").update(normalizedLead).digest("hex");
+      const { data: ledgerRow } = await db
+        .from("query_dedupe_ledger")
+        .select("cooldown_until, executions_count")
+        .eq("query_hash", leadHash)
+        .maybeSingle();
+
+      if (ledgerRow && new Date(String(ledgerRow.cooldown_until)).getTime() > Date.now()) {
+        return { skipped: true, reason: "query_cooldown_active", leadTopic };
+      }
+
       const provider = getSocialDataProvider("x");
-      const searchRes = await provider.searchPosts(leadTopic, { maxResults: 8 });
+      const searchRes = await provider.searchPosts(leadTopic, { maxResults: 8, maxTurns: 1 });
       const ingested = await ingestNormalizedBatch({
         profiles: searchRes.profiles,
         posts: searchRes.posts,
       });
       await recordProviderUsage(searchRes.usage, {
         uniqueRecordsIngested: ingested.uniqueNewPosts,
+        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
         jobId: job.id,
+        agentType: "background_follow_up_lead",
       });
+      await db.from("query_dedupe_ledger").upsert(
+        {
+          query_hash: leadHash,
+          normalized_query: normalizedLead,
+          last_executed_at: new Date().toISOString(),
+          executions_count: Number(ledgerRow?.executions_count ?? 0) + 1,
+          last_posts_fetched: searchRes.posts.length,
+          last_unique_ingested: ingested.uniqueNewPosts,
+          last_cost_usd: searchRes.usage.estimatedCostUsd,
+          cooldown_until: new Date(Date.now() + 12 * 3_600_000).toISOString(),
+        },
+        { onConflict: "query_hash" }
+      );
       return {
         leadTopic,
         fetched: searchRes.posts.length,

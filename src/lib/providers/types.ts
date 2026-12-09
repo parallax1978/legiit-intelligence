@@ -9,14 +9,24 @@ export interface ProviderRateLimitInfo {
 
 export interface ProviderUsageEvent {
   provider: "xai_grok";
+  modelName?: string;
   endpoint: string;
   operation: string;
   requestCount: number;
   recordsReturned: number;
+  tokensIn?: number;
+  tokensOut?: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+  xSearchCalls?: number;
+  xPostsFetched?: number;
+  xUsersFetched?: number;
   httpStatus: number;
   latencyMs: number;
   rateLimit: ProviderRateLimitInfo;
+  actualCostUsd?: number | null;
   estimatedCostUsd: number;
+  costSource?: "provider_reported" | "estimated" | "cached";
 }
 
 export interface NormalizedProfile {

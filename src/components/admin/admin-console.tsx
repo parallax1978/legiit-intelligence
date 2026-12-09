@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
+import { CostIntelligencePanel } from "@/components/admin/cost-intelligence-panel";
 
 interface AdminOverviewData {
   capabilities: Record<string, unknown>;
@@ -262,6 +263,9 @@ export function AdminConsole() {
           </div>
         </div>
       </div>
+
+      {/* Administrative Cost Intelligence Dashboard */}
+      <CostIntelligencePanel />
 
       {/* Feature Flags */}
       <section className="surface-card rounded-2xl p-6 space-y-3">

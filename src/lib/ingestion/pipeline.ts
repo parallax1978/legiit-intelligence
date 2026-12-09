@@ -66,25 +66,57 @@ export async function assertCollectionAllowed(): Promise<void> {
 
 export async function recordProviderUsage(
   usage: ProviderUsageEvent,
-  options?: { uniqueRecordsIngested?: number; jobId?: string }
-): Promise<void> {
+  options?: {
+    uniqueRecordsIngested?: number;
+    duplicateRecordsSkipped?: number;
+    jobId?: string;
+    userId?: string | null;
+    sessionId?: string | null;
+    agentType?: string | null;
+    cacheHit?: boolean;
+  }
+): Promise<string | null> {
   const db = createServiceRoleClient();
-  if (!db) return;
+  if (!db) return null;
 
-  await db.from("provider_usage").insert({
-    provider: usage.provider,
-    endpoint: usage.endpoint,
-    operation: usage.operation,
-    request_count: usage.requestCount,
-    records_returned: usage.recordsReturned,
-    unique_records_ingested: options?.uniqueRecordsIngested ?? 0,
-    http_status: usage.httpStatus,
-    latency_ms: usage.latencyMs,
-    rate_limit_remaining: usage.rateLimit.remaining,
-    rate_limit_reset_at: usage.rateLimit.resetAtIso,
-    estimated_cost_usd: usage.estimatedCostUsd,
-    job_id: options?.jobId ?? null,
-  });
+  const { data } = await db
+    .from("provider_usage")
+    .insert({
+      provider: usage.provider,
+      model_name: usage.modelName ?? "grok-4.20-0309-non-reasoning",
+      endpoint: usage.endpoint,
+      operation: usage.operation,
+      request_count: usage.requestCount,
+      records_returned: usage.recordsReturned,
+      unique_records_ingested: options?.uniqueRecordsIngested ?? 0,
+      duplicate_records_skipped: options?.duplicateRecordsSkipped ?? 0,
+      tokens_in: usage.tokensIn ?? 0,
+      tokens_out: usage.tokensOut ?? 0,
+      cached_tokens: usage.cachedTokens ?? 0,
+      reasoning_tokens: usage.reasoningTokens ?? 0,
+      x_search_calls: usage.xSearchCalls ?? 0,
+      x_posts_fetched: usage.xPostsFetched ?? 0,
+      x_users_fetched: usage.xUsersFetched ?? 0,
+      http_status: usage.httpStatus,
+      latency_ms: usage.latencyMs,
+      rate_limit_remaining: usage.rateLimit.remaining,
+      rate_limit_reset_at: usage.rateLimit.resetAtIso,
+      actual_cost_usd: usage.actualCostUsd ?? null,
+      estimated_cost_usd: usage.estimatedCostUsd,
+      cost_source:
+        options?.cacheHit
+          ? "cached"
+          : usage.costSource ?? (usage.actualCostUsd != null ? "provider_reported" : "estimated"),
+      cache_hit: Boolean(options?.cacheHit),
+      job_id: options?.jobId ?? null,
+      user_id: options?.userId ?? null,
+      session_id: options?.sessionId ?? null,
+      agent_type: options?.agentType ?? (options?.jobId ? "background_worker" : null),
+    })
+    .select("id")
+    .maybeSingle();
+
+  return data?.id ? String(data.id) : null;
 }
 
 export async function refreshTopicCounts(topicIds: string[]): Promise<void> {

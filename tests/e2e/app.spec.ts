@@ -63,6 +63,9 @@ test.describe("Legiit Intelligence — Desktop & Mobile Launch Verification", ()
     const adminApi = await request.get("/api/admin/overview");
     expect(adminApi.status()).toBe(401);
 
+    const costApi = await request.get("/api/admin/cost-intelligence");
+    expect(costApi.status()).toBe(401);
+
     const mcpApi = await request.post("/api/mcp", {
       data: { jsonrpc: "2.0", id: 1, method: "tools/list" },
     });

@@ -1,11 +1,11 @@
-import { getServerEnv } from "@/lib/env";
+import { getResolvedXaiApiKey, getServerEnv } from "@/lib/env";
 import type { PlatformSlug } from "@/lib/supabase/types";
 import {
   PlatformInDevelopmentError,
-  ProviderNotConfiguredError,
   type SocialDataProvider,
 } from "@/lib/providers/types";
 import { XOfficialProvider } from "@/lib/providers/x-official/client";
+import { XaiGrokProvider } from "@/lib/providers/xai-grok/client";
 
 export const PLATFORM_CATALOG: Array<{
   slug: PlatformSlug;
@@ -17,7 +17,8 @@ export const PLATFORM_CATALOG: Array<{
     slug: "x",
     name: "X",
     status: "active",
-    summary: "Official X API v2 public English discovery & OAuth 2.0 PKCE own-account analytics.",
+    summary:
+      "First-party X discovery powered by xAI Grok API (x_search) with replaceable Official X API v2 adapter.",
   },
   {
     slug: "facebook",
@@ -51,22 +52,30 @@ export function isPlatformActive(slug: PlatformSlug): boolean {
 
 export function getSocialDataProvider(
   platformSlug: PlatformSlug = "x",
-  options?: { bearerToken?: string; fetchFn?: typeof fetch }
+  options?: {
+    providerOverride?: "xai_grok" | "x_official";
+    bearerToken?: string;
+    xaiApiKey?: string;
+    fetchFn?: typeof fetch;
+  }
 ): SocialDataProvider {
   if (platformSlug !== "x") {
     throw new PlatformInDevelopmentError(platformSlug);
   }
 
   const env = getServerEnv();
-  if (env.SOCIAL_DATA_PROVIDER !== "x_official") {
-    throw new ProviderNotConfiguredError(
-      `Unsupported SOCIAL_DATA_PROVIDER=${env.SOCIAL_DATA_PROVIDER}. Launch requires x_official.`
-    );
+  const activeProvider = options?.providerOverride ?? env.SOCIAL_DATA_PROVIDER;
+
+  if (activeProvider === "xai_grok") {
+    return new XaiGrokProvider({
+      apiKey: options?.xaiApiKey ?? getResolvedXaiApiKey(),
+      model: env.XAI_MODEL,
+      fetchFn: options?.fetchFn,
+    });
   }
 
-  const bearerToken = options?.bearerToken ?? env.X_BEARER_TOKEN;
   return new XOfficialProvider({
-    bearerToken,
+    bearerToken: options?.bearerToken ?? env.X_BEARER_TOKEN,
     fetchFn: options?.fetchFn,
   });
 }

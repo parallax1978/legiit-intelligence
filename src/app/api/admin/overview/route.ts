@@ -94,7 +94,7 @@ export async function GET() {
     let totalUniqueIngested = 0;
     for (const u of usage ?? []) {
       const cost = Number(u.estimated_cost_usd ?? 0);
-      if (u.provider === "x_official") xEstimatedUsd += cost;
+      if (u.provider === "x_official" || u.provider === "xai_grok") xEstimatedUsd += cost;
       if (u.provider === "openai") openaiEstimatedUsd += cost;
       totalReturned += Number(u.records_returned ?? 0);
       totalUniqueIngested += Number(u.unique_records_ingested ?? 0);

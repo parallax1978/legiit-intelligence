@@ -1,6 +1,6 @@
 import "server-only";
 import { z } from "zod";
-import { getServerEnv } from "@/lib/env";
+import { getResolvedXaiApiKey, getServerEnv } from "@/lib/env";
 import { hashContent } from "@/lib/crypto/tokens";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import {
@@ -14,7 +14,7 @@ export const TOPIC_CLASSIFIER_PROMPT_VERSION = "topic-classifier-v1";
 export const RESEARCH_FILTER_PROMPT_VERSION = "research-filter-v1";
 export const RESEARCH_SYNTHESIS_PROMPT_VERSION = "research-synthesis-v1";
 
-// Reference token pricing for OpenAI gpt-4.1-mini estimation ($/1M tokens)
+// Reference token pricing estimation ($/1M tokens)
 const ESTIMATED_INPUT_PER_MILLION_USD = 0.4;
 const ESTIMATED_OUTPUT_PER_MILLION_USD = 1.6;
 
@@ -50,6 +50,33 @@ interface OpenAIJsonCallResult<T> {
   cached: boolean;
 }
 
+function resolveAiBackend(): {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  providerLedgerKey: "openai" | "xai_grok";
+} | null {
+  const env = getServerEnv();
+  if (env.OPENAI_API_KEY) {
+    return {
+      apiKey: env.OPENAI_API_KEY,
+      baseUrl: "https://api.openai.com/v1",
+      model: env.OPENAI_MODEL || "gpt-4.1-mini",
+      providerLedgerKey: "openai",
+    };
+  }
+  const xaiKey = getResolvedXaiApiKey();
+  if (xaiKey) {
+    return {
+      apiKey: xaiKey,
+      baseUrl: "https://api.x.ai/v1",
+      model: env.XAI_MODEL || "grok-4.20-0309-non-reasoning",
+      providerLedgerKey: "xai_grok",
+    };
+  }
+  return null;
+}
+
 async function callOpenAIJson<T>(params: {
   systemPrompt: string;
   userPrompt: string;
@@ -62,13 +89,13 @@ async function callOpenAIJson<T>(params: {
   };
   fetchFn?: typeof fetch;
 }): Promise<OpenAIJsonCallResult<T>> {
-  const env = getServerEnv();
-  if (!env.OPENAI_API_KEY) {
+  const backend = resolveAiBackend();
+  if (!backend) {
     throw new OpenAINotConfiguredError(
-      "OPENAI_API_KEY is not configured. Configure OpenAI credentials to enable AI research and topic classification."
+      "No AI API key configured. Provide XAI_API_KEY (Grok) or OPENAI_API_KEY."
     );
   }
-  const model = env.OPENAI_MODEL || "gpt-4.1-mini";
+  const { apiKey, baseUrl, model, providerLedgerKey } = backend;
   const db = createServiceRoleClient();
 
   if (params.cacheKey && db) {
@@ -98,10 +125,10 @@ async function callOpenAIJson<T>(params: {
 
   const fetchFn = params.fetchFn ?? fetch;
   const started = Date.now();
-  const res = await fetchFn("https://api.openai.com/v1/chat/completions", {
+  const res = await fetchFn(`${baseUrl}/chat/completions`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${env.OPENAI_API_KEY}`,
+      Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -120,13 +147,15 @@ async function callOpenAIJson<T>(params: {
   const payload = (await res.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number };
-    error?: { message?: string };
+    error?: string | { message?: string };
   };
 
   if (!res.ok) {
-    throw new Error(
-      payload.error?.message ?? `OpenAI API returned HTTP ${res.status}`
-    );
+    const msg =
+      typeof payload.error === "string"
+        ? payload.error
+        : payload.error?.message ?? `AI API returned HTTP ${res.status}`;
+    throw new Error(msg);
   }
 
   const rawContent = payload.choices?.[0]?.message?.content ?? "{}";
@@ -138,14 +167,14 @@ async function callOpenAIJson<T>(params: {
   try {
     parsedJson = JSON.parse(rawContent);
   } catch {
-    throw new Error("OpenAI returned malformed JSON payload.");
+    throw new Error("AI backend returned malformed JSON payload.");
   }
 
   const validated = params.schema.parse(parsedJson);
 
   if (db) {
     void db.from("provider_usage").insert({
-      provider: "openai",
+      provider: providerLedgerKey,
       endpoint: "/v1/chat/completions",
       operation: params.operation,
       request_count: 1,
@@ -258,10 +287,9 @@ export async function runGroundedResearchAssistant(params: {
   availableTopicSlugs: string[];
 }): Promise<GroundedResearchResponse> {
   const cleanPrompt = params.prompt.trim().slice(0, 500);
-  const env = getServerEnv();
 
-  // Deterministic fallback filter extraction when OpenAI key is not yet configured
-  if (!env.OPENAI_API_KEY) {
+  // Deterministic fallback filter extraction when no AI key is configured
+  if (!resolveAiBackend()) {
     const fallbackFilters = SearchFiltersSchema.parse({
       q: cleanPrompt.slice(0, 120),
       sortBy: "outlier_desc",
@@ -273,15 +301,15 @@ export async function runGroundedResearchAssistant(params: {
       naturalLanguagePrompt: cleanPrompt,
       translatedFilters: searchRes.appliedFilters,
       filterRationale:
-        "OpenAI API key is not configured; executed direct keyword search against indexed records instead.",
+        "No AI key configured; executed direct keyword search against indexed records instead.",
       summary:
         searchRes.items.length > 0
-          ? `Found ${searchRes.items.length} indexed English posts matching "${fallbackFilters.q}". Configure OPENAI_API_KEY for natural-language filter translation and grounded synthesis.`
+          ? `Found ${searchRes.items.length} indexed English posts matching "${fallbackFilters.q}". Configure XAI_API_KEY (Grok) or OPENAI_API_KEY for natural-language filter translation and grounded synthesis.`
           : searchRes.emptyMessage ??
-            "OpenAI research assistant requires OPENAI_API_KEY and indexed X posts.",
+            "AI research assistant requires XAI_API_KEY (Grok) or OPENAI_API_KEY and indexed X posts.",
       keyFindings: [],
       caveats: [
-        "AI synthesis unavailable until OPENAI_API_KEY is configured.",
+        "AI synthesis unavailable until XAI_API_KEY or OPENAI_API_KEY is configured.",
         searchRes.coverageCaveat,
       ],
       citations: searchRes.items.slice(0, 8).map((item) => ({
@@ -432,9 +460,7 @@ export async function classifyPostTopicsWithOpenAI(params: {
     { topics: Array<{ slug: string; confidence: number }>; model: string; promptVersion: string }
   >();
   if (params.posts.length === 0) return results;
-
-  const env = getServerEnv();
-  if (!env.OPENAI_API_KEY) return results;
+  if (!resolveAiBackend()) return results;
 
   const allowedSet = new Set(params.allowedSlugs);
   const batch = params.posts.slice(0, 15);

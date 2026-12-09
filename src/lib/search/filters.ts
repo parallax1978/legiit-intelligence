@@ -625,10 +625,10 @@ export async function executePostSearch(
       "No indexed English posts match these exact filters. Try broadening your date range, metrics, or keywords.";
 
     if (coverage.active_posts === 0) {
-      if (!caps.xBearerConfigured) {
+      if (!caps.dataProviderConfigured) {
         emptyReason = "provider_unconfigured";
         emptyMessage =
-          "Official X API v2 credentials have not been configured yet. Once connected and enabled by the owner, real English X posts will appear here.";
+          "Data provider credentials have not been configured yet. Once connected and enabled by the owner, real English X posts will appear here.";
       } else {
         emptyReason = "pending_collection";
         emptyMessage = state.collectionEnabled

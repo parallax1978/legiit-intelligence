@@ -5,6 +5,8 @@ import { buildPublicSubjectKey, checkAndConsumeQuota } from "@/lib/quotas/limite
 import { runGroundedResearchAssistant } from "@/lib/ai/client";
 import { getTopicsCatalog } from "@/lib/search/filters";
 
+export const maxDuration = 60;
+
 const BodySchema = z.object({
   prompt: z.string().min(3).max(500),
 });

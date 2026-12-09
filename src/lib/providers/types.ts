@@ -8,7 +8,7 @@ export interface ProviderRateLimitInfo {
 }
 
 export interface ProviderUsageEvent {
-  provider: "x_official";
+  provider: "x_official" | "xai_grok";
   endpoint: string;
   operation: string;
   requestCount: number;

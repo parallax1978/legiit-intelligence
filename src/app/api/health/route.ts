@@ -30,9 +30,12 @@ export async function GET() {
       },
       integrations: {
         supabaseConfigured: capabilities.supabaseConfigured,
+        dataProviderConfigured: capabilities.dataProviderConfigured,
+        xaiGrokConfigured: capabilities.xaiConfigured,
         xApiBearerConfigured: capabilities.xBearerConfigured,
         xOAuthConfigured: capabilities.xOAuthConfigured,
         openAIConfigured: capabilities.openAIConfigured,
+        aiConfigured: capabilities.aiConfigured,
         emailConfigured: capabilities.emailConfigured,
         cronConfigured: capabilities.cronSecretConfigured,
       },

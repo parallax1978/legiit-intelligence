@@ -26,7 +26,7 @@ export default async function HomePage() {
       <section className="max-w-4xl mx-auto text-center space-y-6">
         <div className="inline-flex items-center gap-2 rounded-full border border-[#E4E7EC] dark:border-[#2B3648] bg-white dark:bg-[#101828] px-3.5 py-1.5 text-xs font-medium text-[#475467] dark:text-[#D0D5DD]">
           <span className="h-2 w-2 rounded-full brand-gradient" />
-          Official X API v2 &middot; English Public Research &middot; Free Launch
+          Real-Time X Intelligence (xAI Grok) &middot; English Public Research &middot; Free Launch
         </div>
 
         <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-[#101828] dark:text-white leading-[1.12]">

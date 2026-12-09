@@ -1,68 +1,42 @@
+import { XaiGrokProvider } from "../src/lib/providers/xai-grok/client";
 import { XOfficialProvider } from "../src/lib/providers/x-official/client";
 
 /**
- * Gate 1 Bounded Official X API v2 Smoke Test
- * Requires owner-supplied X_BEARER_TOKEN and explicit COLLECTION_ENABLED=true.
- * Measures unique usable records, missing metrics %, pagination behavior, latency, rate-limit headers, and estimated cost.
+ * Bounded live smoke test supporting xAI Grok (x_search) or Official X API v2.
  */
 async function main() {
-  const bearer = process.env.X_BEARER_TOKEN ?? "";
+  const providerName = process.env.SOCIAL_DATA_PROVIDER ?? "xai_grok";
   const enabled = (process.env.COLLECTION_ENABLED ?? "false").toLowerCase() === "true";
 
-  if (!bearer) {
-    console.error("BLOCKED: X_BEARER_TOKEN is missing. Provide official X API v2 bearer token.");
-    process.exit(1);
-  }
   if (!enabled) {
-    console.error(
-      "BLOCKED: COLLECTION_ENABLED is not true. Confirm X Developer Agreement rights and set COLLECTION_ENABLED=true before running live calls."
-    );
+    console.error("BLOCKED: COLLECTION_ENABLED must be true to execute live calls.");
     process.exit(1);
   }
 
-  const provider = new XOfficialProvider({ bearerToken: bearer });
-  const testQuery = '("content marketing" OR "SEO") -is:retweet lang:en';
+  const xaiKey =
+    process.env.XAI_API_KEY ||
+    (process.env.X_BEARER_TOKEN?.startsWith("xai-") ? process.env.X_BEARER_TOKEN : "");
+  const provider =
+    providerName === "xai_grok"
+      ? new XaiGrokProvider({ apiKey: xaiKey, model: process.env.XAI_MODEL })
+      : new XOfficialProvider({ bearerToken: process.env.X_BEARER_TOKEN ?? "" });
 
-  console.log("Running bounded official X API v2 smoke test (max 2 pages, 10 results/page)...");
+  const testQuery =
+    providerName === "xai_grok"
+      ? "SEO content marketing case study"
+      : '("content marketing" OR "SEO") -is:retweet lang:en';
+
   const page1 = await provider.searchPosts(testQuery, { maxResults: 10 });
-  const allPosts = [...page1.posts];
-  let totalLatencyMs = page1.usage.latencyMs;
-  let totalCostUsd = page1.usage.estimatedCostUsd;
-  let pagesFetched = 1;
-
-  if (page1.nextToken) {
-    const page2 = await provider.searchPosts(testQuery, {
-      maxResults: 10,
-      nextToken: page1.nextToken,
-    });
-    allPosts.push(...page2.posts);
-    totalLatencyMs += page2.usage.latencyMs;
-    totalCostUsd += page2.usage.estimatedCostUsd;
-    pagesFetched += 1;
-  }
-
-  const uniqueIds = new Set(allPosts.map((p) => p.externalId));
-  const missingImpressions = allPosts.filter((p) => p.metrics.impressions === null).length;
-  const missingBookmarks = allPosts.filter((p) => p.metrics.bookmarks === null).length;
-  const usageReport = await provider.getActualUsage();
-
   console.log(
     JSON.stringify(
       {
-        provider: "x_official",
-        endpoint: "/2/tweets/search/recent",
-        pagesFetched,
-        totalReturnedUsableEnglish: allPosts.length,
-        uniqueUsableIds: uniqueIds.size,
-        paginationNextTokenPresent: Boolean(page1.nextToken),
-        missingImpressionsCount: missingImpressions,
-        missingBookmarksCount: missingBookmarks,
-        avgLatencyMs: Math.round(totalLatencyMs / pagesFetched),
-        estimatedCostUsd: Number(totalCostUsd.toFixed(6)),
-        rateLimit: page1.usage.rateLimit,
-        actualUsageEndpointAvailable: usageReport.available,
-        creditBalanceUsd: usageReport.creditBalanceUsd,
-        sampleCanonicalUrls: allPosts.slice(0, 3).map((p) => p.canonicalUrl),
+        provider: provider.providerKey,
+        returnedUsableEnglish: page1.posts.length,
+        profilesDiscovered: page1.profiles.length,
+        latencyMs: page1.usage.latencyMs,
+        estimatedCostUsd: page1.usage.estimatedCostUsd,
+        missingImpressions: page1.posts.filter((p) => p.metrics.impressions === null).length,
+        sampleCanonicalUrls: page1.posts.slice(0, 3).map((p) => p.canonicalUrl),
       },
       null,
       2

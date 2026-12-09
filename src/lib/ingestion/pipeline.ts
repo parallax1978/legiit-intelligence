@@ -32,8 +32,12 @@ export async function assertCollectionAllowed(): Promise<void> {
   if (!caps.collectionEnvEnabled) {
     reasons.push("COLLECTION_ENABLED environment flag is false.");
   }
-  if (!caps.xBearerConfigured) {
-    reasons.push("X_BEARER_TOKEN is not configured.");
+  if (!caps.dataProviderConfigured) {
+    reasons.push(
+      caps.provider === "xai_grok"
+        ? "XAI_API_KEY is not configured."
+        : "X_BEARER_TOKEN is not configured."
+    );
   }
   const db = createServiceRoleClient();
   if (!db) {

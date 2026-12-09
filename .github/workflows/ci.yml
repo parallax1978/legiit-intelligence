@@ -38,7 +38,7 @@ jobs:
         run: pnpm build
         env:
           NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
-          SOCIAL_DATA_PROVIDER: x_official
+          SOCIAL_DATA_PROVIDER: xai_grok
           COLLECTION_ENABLED: "false"
 
       - name: Install Playwright Chromium
@@ -48,5 +48,5 @@ jobs:
         run: pnpm test:e2e
         env:
           NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
-          SOCIAL_DATA_PROVIDER: x_official
+          SOCIAL_DATA_PROVIDER: xai_grok
           COLLECTION_ENABLED: "false"

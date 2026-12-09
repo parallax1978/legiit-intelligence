@@ -74,3 +74,5 @@
    - Reduced steady-state autonomous background burn from **~$35–$57/day ($1,050–$1,700/mo)** to **~$0.85–$1.20/day (~$26–$36/mo)** — a **~97% reduction** while keeping homepage intelligence fresh and demand-driven!
 7. **Administrative Cost Intelligence Dashboard (`/admin`, `/api/admin/cost-intelligence`)**:
    - Full live visibility into total spend (Provider-Reported vs. Estimated), daily/weekly/monthly spend, projected monthly spend, cost per user/session/agent/post/creator, cost by model & operation, cache hit rate, and duplicate retrieval rate — with zero arbitrary spending blocks.
+8. **Owner-Configurable Research Quality & Spend Controls (`/admin`, `src/lib/config/intelligence-policy.ts`)**:
+   - All four levers (**Background Research Frequency**, **Research Depth**, **Source Requirements & Reuse**, and **Collection Volume & Database Growth**) are directly editable in `/admin` with one-click presets (*Balanced Efficiency*, *Deep Intelligence*, *Aggressive Database Growth*), stored in `system_settings.intelligence_policy`, and enforced live without code redeploys. Hourly cron triggers skip at `$0.00` API cost when inside the owner's configured interval.

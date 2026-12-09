@@ -2,6 +2,7 @@ import "server-only";
 import crypto from "crypto";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
+import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
 
 /**
  * Generates diverse English discovery query variants for seeded topics
@@ -88,34 +89,57 @@ export function hashNormalizedQuery(query: string): string {
 }
 
 /**
- * Schedules bounded, demand-prioritized discovery + metric refresh jobs:
+ * Schedules demand-prioritized discovery + metric refresh jobs governed dynamically
+ * by the owner's `/admin` Intelligence & Collection Controls (`intelligence_policy`):
+ * - Honors `discoveryIntervalHours` (skips at $0 cost between configured windows unless forced)
  * - Prioritizes `user_search_gap` topics driven by real user research demand first
- * - Skips queries still within active `query_dedupe_ledger` cooldown to eliminate duplicate search burn
- * - Caps default batch size to 2 queries (8 results each) and refreshes up to 6 fresh posts every 6h
+ * - Skips queries still within active `query_dedupe_ledger` cooldown
+ * - Honors `maxJobsPerCron`, `maxResultsPerSearch`, `freshRefreshMinutes`, and `maxFreshPostsPerRefresh`
  */
-export async function scheduleAutonomousDiscoveryCycle(): Promise<{
+export async function scheduleAutonomousDiscoveryCycle(options?: {
+  force?: boolean;
+}): Promise<{
   enqueuedDiscoveryJobs: number;
   enqueuedRefreshJobs: number;
   skippedCooldownQueries: number;
+  skippedInterval?: boolean;
 }> {
   await assertCollectionAllowed();
   const db = createServiceRoleClient();
   if (!db) throw new Error("Supabase service client required.");
 
+  const policy = await getIntelligencePolicy();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (!options?.force) {
+    const { data: stateRow } = await db
+      .from("system_settings")
+      .select("value")
+      .eq("key", "discovery_runtime_state")
+      .maybeSingle();
+
+    const lastScheduledAt = (stateRow?.value as { last_scheduled_at?: string } | null)
+      ?.last_scheduled_at;
+    if (lastScheduledAt) {
+      const intervalMs = Math.max(1, policy.discoveryIntervalHours) * 3_600_000 - 5 * 60_000;
+      if (nowMs - new Date(lastScheduledAt).getTime() < intervalMs) {
+        return {
+          enqueuedDiscoveryJobs: 0,
+          enqueuedRefreshJobs: 0,
+          skippedCooldownQueries: 0,
+          skippedInterval: true,
+        };
+      }
+    }
+  }
+
   await ensureSeededDiscoveryQueries();
 
-  const { data: policyRow } = await db
-    .from("system_settings")
-    .select("value")
-    .eq("key", "collection_policy")
-    .maybeSingle();
+  const maxJobs = policy.maxJobsPerCron;
+  const maxResultsPerSearch = policy.maxResultsPerSearch;
 
-  const policy = (policyRow?.value as Record<string, number> | undefined) ?? {};
-  const maxJobs = Math.max(1, Math.min(policy.max_jobs_per_cron ?? 2, 10));
-  const maxResultsPerSearch = Math.max(5, Math.min(policy.max_results_per_search ?? 8, 12));
-  const nowIso = new Date().toISOString();
-
-  // 1. Prioritize demand-driven queries (`user_search_gap`), then highest-yield core queries, then 1 exploration slot
+  // 1. Prioritize demand-driven queries (`user_search_gap`), then highest-yield core queries, then exploration slots
   const [{ data: demandQueries }, { data: exploitQueries }, { data: exploreQueries }, { data: activeCooldowns }] =
     await Promise.all([
       db
@@ -177,10 +201,14 @@ export async function scheduleAutonomousDiscoveryCycle(): Promise<{
   }
 
   let enqueuedDiscoveryJobs = 0;
-  const sixHourBucket = Math.floor(Date.now() / (6 * 3_600_000));
+  const intervalBucket = Math.floor(
+    nowMs / (Math.max(1, policy.discoveryIntervalHours) * 3_600_000)
+  );
 
   for (const dq of selected) {
-    const dedupeKey = `discovery:${dq.id}:${sixHourBucket}`;
+    const dedupeKey = options?.force
+      ? `discovery:${dq.id}:manual:${Math.floor(nowMs / 60_000)}`
+      : `discovery:${dq.id}:${intervalBucket}`;
     const { error } = await db.from("jobs").insert({
       job_type: "discovery_search",
       dedupe_key: dedupeKey,
@@ -196,33 +224,43 @@ export async function scheduleAutonomousDiscoveryCycle(): Promise<{
     if (!error) enqueuedDiscoveryJobs += 1;
   }
 
-  // Schedule bounded metric refresh (max 6 fresh posts every 6 hours) to preserve velocity signals without burning credits
-  const freshCutoff = new Date(
-    Date.now() - (policy.fresh_refresh_minutes ?? 360) * 60_000
-  ).toISOString();
-  const recentWindow = new Date(Date.now() - 48 * 3_600_000).toISOString();
-
-  const { data: freshPosts } = await db
-    .from("posts")
-    .select("external_id")
-    .eq("deletion_state", "active")
-    .gte("published_at", recentWindow)
-    .lt("latest_metrics_observed_at", freshCutoff)
-    .order("latest_engagement", { ascending: false, nullsFirst: false })
-    .limit(6);
-
+  // Schedule bounded metric refresh per owner's configured freshRefreshMinutes & maxFreshPostsPerRefresh
   let enqueuedRefreshJobs = 0;
-  if (freshPosts && freshPosts.length > 0) {
-    const ids = freshPosts.map((p) => String(p.external_id));
-    const dedupeKey = `refresh:fresh:${sixHourBucket}`;
-    const { error } = await db.from("jobs").insert({
-      job_type: "batch_metrics_refresh",
-      dedupe_key: dedupeKey,
-      priority: 50,
-      payload: { external_post_ids: ids },
-    });
-    if (!error) enqueuedRefreshJobs += 1;
+  if (policy.maxFreshPostsPerRefresh > 0) {
+    const freshCutoff = new Date(nowMs - policy.freshRefreshMinutes * 60_000).toISOString();
+    const recentWindow = new Date(nowMs - 48 * 3_600_000).toISOString();
+
+    const { data: freshPosts } = await db
+      .from("posts")
+      .select("external_id")
+      .eq("deletion_state", "active")
+      .gte("published_at", recentWindow)
+      .lt("latest_metrics_observed_at", freshCutoff)
+      .order("latest_engagement", { ascending: false, nullsFirst: false })
+      .limit(policy.maxFreshPostsPerRefresh);
+
+    if (freshPosts && freshPosts.length > 0) {
+      const ids = freshPosts.map((p) => String(p.external_id));
+      const dedupeKey = `refresh:fresh:${intervalBucket}`;
+      const { error } = await db.from("jobs").insert({
+        job_type: "batch_metrics_refresh",
+        dedupe_key: dedupeKey,
+        priority: 50,
+        payload: { external_post_ids: ids },
+      });
+      if (!error) enqueuedRefreshJobs += 1;
+    }
   }
+
+  await db.from("system_settings").upsert({
+    key: "discovery_runtime_state",
+    value: {
+      last_scheduled_at: nowIso,
+      enqueued_discovery_jobs: enqueuedDiscoveryJobs,
+      enqueued_refresh_jobs: enqueuedRefreshJobs,
+    },
+    updated_at: nowIso,
+  });
 
   return { enqueuedDiscoveryJobs, enqueuedRefreshJobs, skippedCooldownQueries };
 }

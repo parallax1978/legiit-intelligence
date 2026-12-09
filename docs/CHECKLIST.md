@@ -14,10 +14,10 @@
   - Deduplicated persistence to Supabase + automatic discovery of new creators + demand-driven `user_search_gap` leads
   - Adaptive structured intelligence report clearly distinguishing Observed Facts/Metrics from AI Assessments
   - Multi-turn conversational session continuity (`/research`, `/research/[slug]` shareable reports)
-- [x] **Cost Intelligence & Efficiency Architecture (`docs/COST_AUDIT.md`, `/api/admin/cost-intelligence`, `/admin`)**:
+- [x] **Cost Intelligence & Owner-Configurable Controls (`docs/COST_AUDIT.md`, `/api/admin/cost-intelligence`, `/admin`)**:
   - Task-complexity model router (`src/lib/intelligence/model-router.ts`) defaulting to `grok-4.20-0309-non-reasoning`
   - Full token (`input`, `cached`, `output`, `reasoning`), `x_search` tool count, and `provider_reported` vs `estimated` USD cost telemetry
-  - Right-sized non-overlapping background cron schedules (`vercel.json`: 6h agents, 6h demand-driven discovery, 30m worker, daily compliance/alerts; removed auto-spawning random `author_timeline` jobs)
+  - Live `/admin` **Research Quality & Spend Controls** (`src/lib/config/intelligence-policy.ts`, `IntelligencePolicyPanel`) + presets (*Balanced Efficiency*, *Deep Intelligence*, *Aggressive Database Growth*) governing background research frequency, research depth, source requirements & DB reuse thresholds, and collection volume — taking effect immediately without code deploys
   - Comprehensive Admin Cost Intelligence Dashboard with zero arbitrary spending blocks
 - [x] **Content Opportunity Engine & Original Content Generator (`src/lib/intelligence/content-generator.ts`)**: Generates business-aligned opportunities (topic, audience, hook, format, rationale, supporting research, lifecycle stage, source links) and original X/Facebook/LinkedIn posts & video scripts.
 - [x] **Autonomous Background Intelligence Agents (`src/lib/intelligence/agents.ts`, `/api/cron/agents`)**: Scheduled via `vercel.json` and Admin controls to continuously generate live homepage briefings (`trending_now`, `content_opportunities`, `controversial_discussions`) with 5.5h freshness guard.

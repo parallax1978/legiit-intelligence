@@ -11,6 +11,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { CostIntelligencePanel } from "@/components/admin/cost-intelligence-panel";
+import { IntelligencePolicyPanel } from "@/components/admin/intelligence-policy-panel";
+import type { IntelligencePolicy } from "@/lib/config/intelligence-policy";
 
 interface AdminOverviewData {
   capabilities: Record<string, unknown>;
@@ -26,6 +28,8 @@ interface AdminOverviewData {
     posts_last_24h: number;
     last_post_ingested_at: string | null;
   };
+  intelligencePolicy?: IntelligencePolicy;
+  policyPresets?: Record<string, { label: string; summary: string; policy: IntelligencePolicy }>;
   jobsSummary: Record<string, number>;
   recentJobs: Array<{
     id: string;
@@ -266,6 +270,18 @@ export function AdminConsole() {
 
       {/* Administrative Cost Intelligence Dashboard */}
       <CostIntelligencePanel />
+
+      {/* Owner-Configurable Research Quality, Frequency & Collection Volume Controls */}
+      {data.intelligencePolicy && data.policyPresets && (
+        <IntelligencePolicyPanel
+          initialPolicy={data.intelligencePolicy}
+          presets={data.policyPresets}
+          busy={busy}
+          onSave={async (policy) => {
+            await callControl({ action: "update_intelligence_policy", policy });
+          }}
+        />
+      )}
 
       {/* Feature Flags */}
       <section className="surface-card rounded-2xl p-6 space-y-3">

@@ -13,6 +13,7 @@ import {
 import { classifyPostTopicsWithGrok } from "@/lib/ai/client";
 import { sendOpsAnomalyEmail, sendSavedSearchDigestEmail } from "@/lib/email/mailer";
 import { executePostSearch } from "@/lib/search/filters";
+import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
 
 interface LeasedJob {
   id: string;
@@ -187,12 +188,16 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
   switch (job.job_type) {
     case "discovery_search": {
       await assertCollectionAllowed();
+      const policy = await getIntelligencePolicy();
       const provider = getSocialDataProvider("x");
       const queryText = String(job.payload.query_text ?? "").trim();
       const discoveryQueryId = job.payload.discovery_query_id as string | undefined;
       const topicId = (job.payload.topic_id as string | null) ?? null;
       const sinceId = job.payload.since_id as string | undefined;
-      const maxResults = Math.max(5, Math.min(Number(job.payload.max_results ?? 8), 12));
+      const maxResults = Math.max(
+        5,
+        Math.min(Number(job.payload.max_results ?? policy.maxResultsPerSearch), 12)
+      );
 
       if (!queryText) return { skipped: true, reason: "Empty discovery query" };
 
@@ -222,7 +227,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
       const searchRes = await provider.searchPosts(queryText, {
         maxResults,
         sinceId,
-        maxTurns: 1,
+        maxTurns: policy.maxSearchTurns,
       });
 
       const ingested = await ingestNormalizedBatch({
@@ -238,8 +243,11 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         agentType: "background_discovery",
       });
 
-      // Record execution in query_dedupe_ledger (longer cooldown if yield was zero)
-      const cooldownHours = ingested.uniqueNewPosts > 0 ? 6 : 18;
+      // Record execution in query_dedupe_ledger using owner's configured discoveryCooldownHours
+      const cooldownHours =
+        ingested.uniqueNewPosts > 0
+          ? policy.discoveryCooldownHours
+          : Math.max(policy.discoveryCooldownHours * 2, 12);
       await db.from("query_dedupe_ledger").upsert(
         {
           query_hash: queryHash,
@@ -254,7 +262,7 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
         { onConflict: "query_hash" }
       );
 
-      // Update discovery query yield & next schedule window (minimum 6h, up to 24h for low yield)
+      // Update discovery query yield & next schedule window
       if (discoveryQueryId) {
         const { data: existingDq } = await db
           .from("discovery_queries")
@@ -270,7 +278,9 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
           Number(existingDq?.total_duplicates ?? 0) + ingested.duplicatePostsUpdated;
         const yieldScore = totalFetched > 0 ? Number((totalUnique / totalFetched).toFixed(4)) : 0.25;
         const dupRate = totalFetched > 0 ? Number((totalDups / totalFetched).toFixed(4)) : 0;
-        const nextDelayHours = yieldScore >= 0.6 ? 6 : yieldScore >= 0.3 ? 12 : 24;
+        const baseDelay = policy.discoveryCooldownHours;
+        const nextDelayHours =
+          yieldScore >= 0.6 ? baseDelay : yieldScore >= 0.3 ? baseDelay * 2 : baseDelay * 3;
 
         await db
           .from("discovery_queries")
@@ -292,8 +302,20 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
           .eq("id", discoveryQueryId);
       }
 
-      // Cost Optimization: Do NOT auto-spawn unrequested author_timeline jobs for random authors;
-      // creator timelines are now fetched on-demand via Profile Grader or explicit Creator Requests.
+      // Optionally expand newly discovered creator timelines if configured by owner in /admin (default 0)
+      if (policy.autoTimelineAuthorsPerDiscovery > 0) {
+        for (const externalUserId of ingested.discoveredAuthorExternalIds.slice(
+          0,
+          policy.autoTimelineAuthorsPerDiscovery
+        )) {
+          await db.from("jobs").insert({
+            job_type: "author_timeline",
+            dedupe_key: `timeline:${externalUserId}:${new Date().toISOString().slice(0, 10)}`,
+            priority: 45,
+            payload: { external_user_id: externalUserId, max_results: policy.maxResultsPerSearch },
+          });
+        }
+      }
 
       return {
         fetched: searchRes.posts.length,
@@ -361,37 +383,44 @@ async function executeSingleJob(job: LeasedJob): Promise<Record<string, unknown>
     case "batch_metrics_refresh": {
       await assertCollectionAllowed();
       const provider = getSocialDataProvider("x");
-      const ids = Array.isArray(job.payload.external_post_ids)
-        ? (job.payload.external_post_ids as string[]).slice(0, 6)
+      const allIds = Array.isArray(job.payload.external_post_ids)
+        ? (job.payload.external_post_ids as string[]).slice(0, 24)
         : [];
-      if (ids.length === 0) return { skipped: true };
+      if (allIds.length === 0) return { skipped: true };
 
-      const batch = await provider.batchLookupPosts(ids);
-      const ingested = await ingestNormalizedBatch({
-        profiles: batch.profiles,
-        posts: batch.posts,
-      });
-
-      await recordProviderUsage(batch.usage, {
-        uniqueRecordsIngested: ingested.uniqueNewPosts,
-        duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
-        jobId: job.id,
-        agentType: "background_metrics_refresh",
-      });
-
-      // Automatically propagate tombstones for any posts reported deleted/protected
+      let totalRefreshed = 0;
       let tombstoned = 0;
-      for (const unavail of batch.unavailablePostIds) {
-        const { data: ok } = await db.rpc("propagate_post_tombstone", {
-          p_platform_slug: "x",
-          p_external_id: unavail.externalId,
-          p_reason: unavail.reason,
+
+      for (let i = 0; i < allIds.length; i += 6) {
+        const chunk = allIds.slice(i, i + 6);
+        const batch = await provider.batchLookupPosts(chunk);
+        const ingested = await ingestNormalizedBatch({
+          profiles: batch.profiles,
+          posts: batch.posts,
         });
-        if (ok) tombstoned += 1;
+
+        await recordProviderUsage(batch.usage, {
+          uniqueRecordsIngested: ingested.uniqueNewPosts,
+          duplicateRecordsSkipped: ingested.duplicatePostsUpdated,
+          jobId: job.id,
+          agentType: "background_metrics_refresh",
+        });
+
+        totalRefreshed += batch.posts.length;
+
+        // Automatically propagate tombstones for any posts reported deleted/protected
+        for (const unavail of batch.unavailablePostIds) {
+          const { data: ok } = await db.rpc("propagate_post_tombstone", {
+            p_platform_slug: "x",
+            p_external_id: unavail.externalId,
+            p_reason: unavail.reason,
+          });
+          if (ok) tombstoned += 1;
+        }
       }
 
       return {
-        refreshed: batch.posts.length,
+        refreshed: totalRefreshed,
         tombstoned,
       };
     }

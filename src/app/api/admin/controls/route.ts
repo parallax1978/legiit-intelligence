@@ -6,6 +6,7 @@ import { getSocialDataProvider } from "@/lib/providers/registry";
 import { runBoundedWorkerBatch } from "@/lib/jobs/worker";
 import { scheduleAutonomousDiscoveryCycle } from "@/lib/discovery/scheduler";
 import { assertCollectionAllowed, recordProviderUsage } from "@/lib/ingestion/pipeline";
+import { IntelligencePolicySchema } from "@/lib/config/intelligence-policy";
 
 const AdminActionSchema = z.discriminatedUnion("action", [
   z.object({
@@ -28,6 +29,10 @@ const AdminActionSchema = z.discriminatedUnion("action", [
     maxJobsPerCron: z.number().int().min(1).max(20),
     freshRefreshMinutes: z.number().int().min(15).max(1440),
     retentionDays: z.number().int().min(7).max(730),
+  }),
+  z.object({
+    action: z.literal("update_intelligence_policy"),
+    policy: IntelligencePolicySchema,
   }),
   z.object({
     action: z.literal("toggle_feature_flag"),
@@ -177,6 +182,39 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
+      case "update_intelligence_policy": {
+        await Promise.all([
+          db.from("system_settings").upsert({
+            key: "intelligence_policy",
+            value: data.policy,
+            updated_by: admin.id,
+            updated_at: nowIso,
+          }),
+          db.from("system_settings").upsert({
+            key: "collection_policy",
+            value: {
+              concurrency: 2,
+              max_jobs_per_cron: data.policy.maxJobsPerCron,
+              fresh_refresh_minutes: data.policy.freshRefreshMinutes,
+              retention_days: 90,
+              exploration_ratio: 0.2,
+              max_results_per_search: data.policy.maxResultsPerSearch,
+            },
+            updated_by: admin.id,
+            updated_at: nowIso,
+          }),
+        ]);
+        await db.from("audit_events").insert({
+          actor_user_id: admin.id,
+          actor_type: "admin",
+          action: "intelligence_policy_updated",
+          target_type: "system_settings",
+          target_id: "intelligence_policy",
+          metadata: data.policy,
+        });
+        return NextResponse.json({ ok: true, policy: data.policy });
+      }
+
       case "toggle_feature_flag": {
         // Prevent enabling deferred platform integrations silently without adapter implementation
         if (
@@ -272,7 +310,7 @@ export async function POST(request: Request) {
       }
 
       case "trigger_discovery": {
-        const scheduled = await scheduleAutonomousDiscoveryCycle();
+        const scheduled = await scheduleAutonomousDiscoveryCycle({ force: true });
         await db.from("audit_events").insert({
           actor_user_id: admin.id,
           actor_type: "admin",

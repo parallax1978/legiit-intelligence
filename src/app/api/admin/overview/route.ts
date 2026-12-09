@@ -3,6 +3,10 @@ import { AuthError, requireAdminUser } from "@/lib/auth/session";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { getRuntimeCapabilities } from "@/lib/env";
 import { getIndexCoverage, getSystemCollectionState } from "@/lib/search/filters";
+import {
+  INTELLIGENCE_POLICY_PRESETS,
+  getIntelligencePolicy,
+} from "@/lib/config/intelligence-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -11,9 +15,10 @@ export async function GET() {
     await requireAdminUser();
     const db = createServiceRoleClient();
     const capabilities = getRuntimeCapabilities();
-    const [collectionState, coverage] = await Promise.all([
+    const [collectionState, coverage, intelligencePolicy] = await Promise.all([
       getSystemCollectionState(),
       getIndexCoverage(),
+      getIntelligencePolicy(),
     ]);
 
     if (!db) {
@@ -21,6 +26,8 @@ export async function GET() {
         capabilities,
         collectionState,
         coverage,
+        intelligencePolicy,
+        policyPresets: INTELLIGENCE_POLICY_PRESETS,
         jobsSummary: {},
         recentJobs: [],
         usageSummary: { xaiSearchUsd: 0, xaiAiUsd: 0, totalXaiUsd: 0, totalRequests: 0 },
@@ -108,6 +115,8 @@ export async function GET() {
       capabilities,
       collectionState,
       coverage,
+      intelligencePolicy,
+      policyPresets: INTELLIGENCE_POLICY_PRESETS,
       jobsSummary,
       recentJobs: jobs ?? [],
       usageSummary: {

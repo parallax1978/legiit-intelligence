@@ -190,3 +190,30 @@ describe("XaiGrokProvider Full Token & Tool Telemetry Capture", () => {
     expect(result.usage.costSource).toBe("provider_reported");
   });
 });
+
+describe("Owner-Configurable Intelligence & Collection Policy", () => {
+  it("validates all admin presets and rejects out-of-bounds configuration values", async () => {
+    const { IntelligencePolicySchema, INTELLIGENCE_POLICY_PRESETS } = await import(
+      "@/lib/config/intelligence-policy"
+    );
+
+    for (const preset of Object.values(INTELLIGENCE_POLICY_PRESETS)) {
+      const parsed = IntelligencePolicySchema.safeParse(preset.policy);
+      expect(parsed.success).toBe(true);
+    }
+
+    // Disabling DB short-circuit and shared report cache (0) must be allowed
+    const liveAlways = IntelligencePolicySchema.safeParse({
+      dbSufficiencyMinSources: 0,
+      semanticCacheTtlHours: 0,
+      initialSearchQueries: 3,
+      minVerifiedSources: 10,
+      autoTimelineAuthorsPerDiscovery: 3,
+    });
+    expect(liveAlways.success).toBe(true);
+
+    // Out-of-bounds values must fail cleanly
+    expect(IntelligencePolicySchema.safeParse({ initialSearchQueries: 99 }).success).toBe(false);
+    expect(IntelligencePolicySchema.safeParse({ agentRefreshHours: 0 }).success).toBe(false);
+  });
+});

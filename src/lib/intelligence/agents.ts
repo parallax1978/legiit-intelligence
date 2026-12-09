@@ -2,6 +2,7 @@ import "server-only";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 import { runAutonomousIntelligenceResearch } from "@/lib/intelligence/engine";
+import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
 import type { IntelligenceBriefingRecord } from "@/lib/intelligence/types";
 
 interface AgentMission {
@@ -111,13 +112,10 @@ export async function runSingleIntelligenceAgentMission(
   };
 }
 
-const MIN_BRIEFING_REFRESH_AGE_MS = 5.5 * 3_600_000;
-
 /**
- * Runs ONE autonomous background intelligence agent rotation per cron invocation
- * (keeps execution comfortably inside Vercel serverless 60s timeout) and rotates across
- * trending/emerging topics, SEO/marketing opportunities, and controversial entrepreneur discussions.
- * Skips redundant execution if the oldest active briefing is fresher than 5.5 hours unless forced.
+ * Runs ONE autonomous background intelligence agent rotation per scheduled interval
+ * governed dynamically by the owner's `agentRefreshHours` setting in `/admin`.
+ * Skips at $0.00 API cost if the most recent briefing refresh is within the configured interval.
  */
 export async function runAutonomousAgentCycle(
   specificType?: IntelligenceBriefingRecord["briefing_type"],
@@ -134,6 +132,10 @@ export async function runAutonomousAgentCycle(
   const db = createServiceRoleClient();
   if (!db) throw new Error("Supabase service client required.");
 
+  const policy = await getIntelligencePolicy();
+  // Allow 5-minute clock skew tolerance on hourly cron ticks
+  const refreshWindowMs = Math.max(1, policy.agentRefreshHours) * 3_600_000 - 5 * 60_000;
+
   const { data: existing } = await db
     .from("intelligence_briefings")
     .select("id, briefing_type, generated_at")
@@ -145,6 +147,16 @@ export async function runAutonomousAgentCycle(
       String(r.briefing_type),
       { id: String(r.id), generatedAtMs: new Date(String(r.generated_at)).getTime() },
     ])
+  );
+
+  // If no specific type requested, gate total cadence by the most recent global briefing generation
+  // so 3 missions don't all fire on consecutive hours when owner chose e.g. every 6 hours
+  const mostRecentGlobalMs = Math.max(
+    0,
+    ...Array.from(lastRunByType.values()).map((v) => v.generatedAtMs)
+  );
+  const allMissionsHaveBriefings = AUTONOMOUS_AGENT_MISSIONS.every((m) =>
+    lastRunByType.has(m.briefingType)
   );
 
   let mission: AgentMission | undefined;
@@ -161,14 +173,20 @@ export async function runAutonomousAgentCycle(
   }
 
   const lastEntry = lastRunByType.get(mission.briefingType);
-  if (
-    !options?.force &&
-    lastEntry &&
-    Date.now() - lastEntry.generatedAtMs < MIN_BRIEFING_REFRESH_AGE_MS
-  ) {
+  const withinGlobalCadence =
+    !specificType &&
+    allMissionsHaveBriefings &&
+    mostRecentGlobalMs > 0 &&
+    Date.now() - mostRecentGlobalMs < refreshWindowMs;
+  const withinMissionCadence =
+    Boolean(specificType) &&
+    lastEntry !== undefined &&
+    Date.now() - lastEntry.generatedAtMs < refreshWindowMs;
+
+  if (!options?.force && (withinGlobalCadence || withinMissionCadence)) {
     return {
       executedMission: mission.briefingType,
-      briefingId: lastEntry.id,
+      briefingId: lastEntry?.id ?? null,
       verifiedSources: 0,
       discoveredCreators: 0,
       costUsd: 0,

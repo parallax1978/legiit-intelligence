@@ -18,6 +18,8 @@ The engine refines live searches when few posts qualify. Content ideas and examp
 
 Research persists topical, qualified examples and may refresh supporting observations after new retrieval. Older records without proof remain available as historical data. When a main or comparison source is removed from the index, sessions that relied on those posts and their subsequent turns are withheld. Briefings and performance-only views apply the same verification policy.
 
+When completed live searches produce no qualifying posts, a public snapshot checked within two hours can support a new answer if it passes the current topic check and publication window. This fallback uses proof tied to the post's observed metrics and audience size, keeps the original observation time, and does not count the post as a new discovery.
+
 ## Release validation
 
 Exercise live research across several industries. Compare recommendations against the original linked posts. Record how many qualify, whether the display matches their observed metrics and the comparison record, and cases where the app returns insufficient evidence. Check that an older or unqualified post cannot re-enter through a followed-up report, search shortcut, or cached briefing.

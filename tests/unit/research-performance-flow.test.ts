@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   searchPosts: vi.fn(),
   batchLookupPosts: vi.fn(),
   archiveRows: vi.fn(),
+  qualifiedArchive: vi.fn(),
   chat: vi.fn(),
   qualify: vi.fn(),
   ingest: vi.fn(),
@@ -34,6 +35,9 @@ vi.mock("@/lib/intelligence/grok-json", () => ({
 }));
 vi.mock("@/lib/intelligence/performance", () => ({
   qualifyExceptionalPerformance: mocks.qualify,
+}));
+vi.mock("@/lib/intelligence/qualified-archive", () => ({
+  loadRecentlyQualifiedArchive: mocks.qualifiedArchive,
 }));
 vi.mock("@/lib/config/intelligence-policy", () => ({
   getIntelligencePolicy: vi.fn(async () => ({
@@ -88,6 +92,7 @@ describe("live performance research flow", () => {
     mocks.searchPosts.mockResolvedValue(live);
     mocks.batchLookupPosts.mockResolvedValue({ posts: [], profiles: [], usage });
     mocks.archiveRows.mockResolvedValue({ data: [], error: null });
+    mocks.qualifiedArchive.mockResolvedValue([]);
     mocks.rpc.mockResolvedValue({ error: null });
     mocks.from.mockImplementation((table: string) => {
       if (table !== "posts") throw new Error(`Unexpected read from ${table}`);
@@ -150,6 +155,7 @@ describe("live performance research flow", () => {
     expect(result.report.evidenceStatus).toBe("grounded");
     expect(result.verifiedSources).toHaveLength(3);
     expect(result.reusedDbCount).toBe(0);
+    expect(mocks.qualifiedArchive).not.toHaveBeenCalled();
     expect(mocks.qualify).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ audience: "any" }));
     const saved = mocks.ingest.mock.calls[0]?.[0].posts as NormalizedPost[];
     expect(saved).toHaveLength(3);
@@ -228,6 +234,68 @@ describe("live performance research flow", () => {
     expect(result.report.evidenceStatus).toBe("insufficient");
     expect(result.verifiedSources).toHaveLength(0);
     expect(mocks.ingest).not.toHaveBeenCalled();
+  });
+
+  it("reuses an earlier qualified measurement after live search without refreshing or reingesting it", async () => {
+    const original = buildLiveResult().posts[0]!;
+    const earlier = "2026-12-09T11:00:00.000Z";
+    mocks.qualify.mockResolvedValue({ qualified: [], usage: [] });
+    mocks.qualifiedArchive.mockImplementation(async () => {
+      expect(mocks.searchPosts.mock.calls.length).toBeGreaterThanOrEqual(3);
+      return [{
+        candidate: {
+          externalId: original.externalId, authorUsername: original.authorUsername,
+          authorDisplayName: null, authorBio: null, authorFollowersCount: 1500,
+          text: original.text, publishedAt: original.publishedAt, canonicalUrl: original.canonicalUrl,
+          citationUrl: original.canonicalUrl, contentFormat: "text", postType: "original",
+          impressions: 24_000, likes: 180, reposts: 9, replies: null, quotes: null, bookmarks: null,
+          engagementTotal: 189, outlierScore: null, metricsObservedAt: earlier,
+          origin: "database_reused", queryOrigin: "search rankings",
+        },
+        proof: {
+          version: 1, method: "absolute_threshold", metric: "views", value: 24_000, floor: 10_000,
+          observedAt: earlier, postId: original.externalId, followers: 1500,
+          authorUsername: original.authorUsername, authorVerification: "named_citation",
+        },
+      }];
+    });
+    const standardResponse = mocks.chat.getMockImplementation()!;
+    mocks.chat.mockImplementation(async (request) => {
+      if (!request.operation.startsWith("intelligence_synthesize_report")) return standardResponse(request);
+      expect(request.userPrompt).toContain(`observedAt="${earlier}"`);
+      expect(request.userPrompt).toContain("earlier_verified_observation");
+      return {
+        data: request.schema.parse({
+          winningHooks: [{
+            hookPattern: "Open with one testable change",
+            exampleAngle: "Name the search problem before describing the tactic.",
+            whyItWorks: "A concrete before-and-after gives people something to try.",
+            sourceUrls: ["S1"],
+          }],
+        }),
+        costUsd: 0.001,
+        model: "grok-test",
+      };
+    });
+
+    const result = await runAutonomousIntelligenceResearch({ prompt: "Find standout posts about search rankings on X." });
+    expect(result.report.evidenceStatus).toBe("grounded");
+    expect(result.report.evidenceNote).toContain("verified measurement from earlier research");
+    expect(result.report.recurringNarratives).toEqual([]);
+    expect(result.reusedDbCount).toBe(1);
+    expect(result.verifiedSources).toMatchObject([{
+      externalId: original.externalId, origin: "database_reused",
+      performanceQualification: { observedAt: earlier, value: 24_000 },
+    }]);
+    expect(mocks.ingest).not.toHaveBeenCalled();
+  });
+
+  it("does not use indexed measurements if no live search completes", async () => {
+    mocks.searchPosts.mockRejectedValue(new DOMException("Aborted", "TimeoutError"));
+    mocks.qualify.mockResolvedValue({ qualified: [], usage: [] });
+    const result = await runAutonomousIntelligenceResearch({ prompt: "Find strong search ranking posts" });
+    expect(mocks.qualifiedArchive).not.toHaveBeenCalled();
+    expect(result.report.evidenceStatus).toBe("unavailable");
   });
 
   it("uses the remaining retrieval slot to recheck a strong indexed lead and reports partial coverage", async () => {

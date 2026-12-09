@@ -105,7 +105,7 @@ export function IntelligenceReportView({ turn, businessContext }: ReportViewProp
         <p className="research-report-question">{turn.userPrompt}</p>
         <h2>{olderReport ? "Earlier research" : report.headline || "Your research brief"}</h2>
         <p>{olderReport ? "Run new research to see which posts meet the current performance standard." : report.executiveSummary}</p>
-        {!hasEvidence && !olderReport && report.evidenceNote && report.evidenceNote !== report.executiveSummary && (
+        {!olderReport && report.evidenceNote && report.evidenceNote !== report.executiveSummary && (
           <p className="research-muted">{report.evidenceNote}</p>
         )}
         {!!qualifiedSources.length && <p className="research-report-scope"><BookOpen size={15} /> {qualifiedSources.length} {qualifiedSources.length === 1 ? "post" : "posts"} met the performance standard</p>}

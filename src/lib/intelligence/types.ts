@@ -90,8 +90,9 @@ interface PerformanceObservationProof {
   observedAt: string;
   floor: number;
   authorUsername: string;
-  authorVerification: "named_citation" | "handle_scoped_timeline" | "exact_id_named_citation";
+  authorVerification: "named_citation" | "handle_scoped_timeline" | "exact_id_named_citation" | "exact_id_corroborated";
   authorCitationUrl?: string;
+  authorCorroboration?: { nativePostsFetched: number; matchedTextChars: number };
   postId: string;
   followerObservation?: { method: "native_profile_lookup"; observedAt: string };
 }

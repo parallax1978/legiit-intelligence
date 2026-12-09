@@ -27,7 +27,7 @@ interface BriefingRuntimeState {
   performanceVersion?: number;
 }
 
-const BRIEFING_RUNTIME_KEY = "briefing_runtime_state_performance_v2";
+const BRIEFING_RUNTIME_KEY = "briefing_runtime_state_performance_v3";
 const BRIEFING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MINIMUM_BRIEFING_AUTHORS = 3;
 const FIRST_ATTEMPT_INTERVAL_MS = 4 * 60_000;
@@ -35,16 +35,16 @@ const SPOTLIGHT_CONFIDENCE_NOTE = "One X post met the performance standard. This
 
 const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
   {
-    briefingType: "trending_now",
-    topicSlug: "ai-tools",
-    prompt:
-      "What AI tools or automation use cases are earning an unusually strong response on X this week? Look for smaller practitioners with evidence of outperformance. Cite at least two independent authors per recurring finding and explain a practical next step.",
-  },
-  {
     briefingType: "content_opportunities",
     topicSlug: "seo",
     prompt:
       "What should I create about SEO today? Look for SEO or AI search problems in recent posts earning an unusually strong response on X. Cite two independent authors for a recurring claim. If only one example qualifies, suggest one idea inspired by that example.",
+  },
+  {
+    briefingType: "trending_now",
+    topicSlug: "ai-tools",
+    prompt:
+      "What AI tools or automation use cases are earning an unusually strong response on X this week? Look for smaller practitioners with evidence of outperformance. Cite at least two independent authors per recurring finding and explain a practical next step.",
   },
   {
     briefingType: "controversial_discussions",

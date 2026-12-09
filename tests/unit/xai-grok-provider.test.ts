@@ -155,7 +155,8 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
         const request = JSON.parse(String(init?.body));
         expect(request.input).toContain("strong observed performance");
         expect(request.instructions).toContain("engagement filters");
-        expect(request.instructions).toContain("10000 views");
+        expect(request.instructions).toContain("10000 observed views");
+        expect(request.instructions).toContain("A separate check will qualify the evidence");
         expect(request.instructions).toContain("25000");
         return Response.json({ output_text: '{"posts":[]}' });
       },

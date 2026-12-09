@@ -666,9 +666,9 @@ export class XaiGrokProvider implements SocialDataProvider {
     );
     const endAt = options.endTime ? Date.parse(options.endTime) : NaN;
     const performanceFocus = options.performanceGoal
-      ? `\nTarget posts with observed public performance, using engagement filters in the native keyword search when available. Seek at least ${PERFORMANCE_RULES.views.absoluteFloor} views, ${PERFORMANCE_RULES.likes.absoluteFloor} likes, or ${PERFORMANCE_RULES.reposts.absoluteFloor} reposts, then consider lower totals only if they still meet the discovery floor of ${PERFORMANCE_RULES.views.relativeFloor} views, ${PERFORMANCE_RULES.likes.relativeFloor} likes, or ${PERFORMANCE_RULES.reposts.relativeFloor} reposts. Omit posts with known views below ${PERFORMANCE_RULES.views.relativeFloor} or with no observed qualifying count. Use the topic itself as the search subject. Copy the observed creator follower count if the tool shows it.${options.performanceGoal === "smaller_creators"
-        ? ` Prioritize independent creators with observed follower counts at or below ${SMALL_CREATOR_FOLLOWER_LIMIT} and strong post performance relative to their audience. Return strong candidates with unknown audience size so it can be checked separately.`
-        : " Seek a range of creator sizes and include smaller accounts with strong results."}`
+      ? `\nSearch for posts about the subject that received the strongest observed response. Prefer concrete examples and case studies, and use engagement filters when available without over-narrowing the keyword search. Rank posts with at least ${PERFORMANCE_RULES.views.absoluteFloor} observed views, ${PERFORMANCE_RULES.likes.absoluteFloor} observed likes, or ${PERFORMANCE_RULES.reposts.absoluteFloor} observed reposts first. These are discovery targets. Include other relevant leads if the tool result has limited metrics. A separate check will qualify the evidence. Copy the observed creator follower count when available.${options.performanceGoal === "smaller_creators"
+        ? ` Seek independent accounts with up to ${SMALL_CREATOR_FOLLOWER_LIMIT} followers and disproportionate response. Keep promising posts from accounts whose audience size is unavailable for a separate profile check.`
+        : " Seek posts from a range of creator sizes."}`
       : "";
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
@@ -1050,6 +1050,7 @@ STRICT DATA INTEGRITY RULES:
       profiles: normalized.profiles,
       // Grok returns citations for found posts. A missing result cannot confirm removal.
       unavailablePostIds: [],
+      nativePostsFetched: body.usage?.server_side_tool_usage_details?.x_posts_fetched,
       usage: normalized.usage,
     };
   }

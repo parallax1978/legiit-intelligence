@@ -59,11 +59,20 @@ export function isPerformanceQualification(value: unknown): value is Performance
       typeof proof.authorUsername !== "string" || !/^[a-z0-9_]{1,15}$/i.test(proof.authorUsername) ||
       typeof proof.postId !== "string" || !/^[1-9]\d{4,18}$/.test(proof.postId) ||
       (proof.authorVerification !== "named_citation" && proof.authorVerification !== "handle_scoped_timeline" &&
-        proof.authorVerification !== "exact_id_named_citation") ||
+        proof.authorVerification !== "exact_id_named_citation" && proof.authorVerification !== "exact_id_corroborated") ||
       (proof.followers !== null && !isObservedCount(proof.followers))) return false;
   if (proof.authorVerification === "exact_id_named_citation") {
     const named = parsePerformancePostLink(proof.authorCitationUrl);
     if (named?.id !== proof.postId || named.author !== proof.authorUsername.toLowerCase()) return false;
+  }
+  if (proof.authorVerification === "exact_id_corroborated") {
+    const citation = parsePerformancePostLink(proof.authorCitationUrl);
+    if (citation?.id !== proof.postId ||
+        (citation.author !== null && citation.author !== proof.authorUsername.toLowerCase()) ||
+        !isObservedCount(proof.authorCorroboration?.nativePostsFetched) ||
+        proof.authorCorroboration.nativePostsFetched < 1 ||
+        !isObservedCount(proof.authorCorroboration.matchedTextChars) ||
+        proof.authorCorroboration.matchedTextChars < 24) return false;
   }
   if (proof.followerObservation && (proof.followerObservation.method !== "native_profile_lookup" ||
       typeof proof.followerObservation.observedAt !== "string" ||

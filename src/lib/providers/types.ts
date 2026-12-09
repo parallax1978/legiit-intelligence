@@ -131,6 +131,7 @@ export interface ProviderBatchPostsResult {
   posts: NormalizedPost[];
   profiles: NormalizedProfile[];
   unavailablePostIds: Array<{ externalId: string; reason: string }>;
+  nativePostsFetched?: number;
   usage: ProviderUsageEvent;
 }
 

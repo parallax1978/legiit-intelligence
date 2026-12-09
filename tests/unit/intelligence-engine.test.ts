@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { callGrokStructuredJson, sanitizeUntrustedBlock } from "@/lib/intelligence/grok-json";
 import {
   buildFallbackResearchPlan,
+  buildPrimaryDiscoveryQuery,
   explicitlyRequestsSmallerCreators,
   researchExpansionWindowHours,
   resolveReportSourceReferences,
@@ -10,6 +11,11 @@ import {
 import { z } from "zod";
 
 describe("Autonomous Intelligence Engine Helpers & Safeguards", () => {
+  it("keeps the topic while removing generic discovery instructions", () => {
+    expect(buildPrimaryDiscoveryQuery("High-performing posts about indie game launches on X")).toBe("indie game launches");
+    expect(buildPrimaryDiscoveryQuery("SEO content ideas")).toBe("SEO");
+    expect(buildPrimaryDiscoveryQuery("viral marketing strategy")).toBe("viral marketing strategy");
+  });
   it("limits author size only for explicit source requests", () => {
     expect(explicitlyRequestsSmallerCreators("Find standout posts about indie SaaS")).toBe(false);
     expect(explicitlyRequestsSmallerCreators("What can smaller creators learn from excellent posts?")).toBe(false);

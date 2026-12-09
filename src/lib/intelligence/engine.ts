@@ -20,6 +20,7 @@ import { qualifyExceptionalPerformance } from "@/lib/intelligence/performance";
 import {
   getPerformanceCount,
   isQualifiedPerformanceSource,
+  parsePerformancePostLink,
   PERFORMANCE_METRICS,
   PERFORMANCE_RULES,
   SMALL_CREATOR_FOLLOWER_LIMIT,
@@ -551,8 +552,10 @@ async function findArchivedResearchIds(
     .eq("profiles.is_protected", false)
     .eq("provenance->>provider", "xai_grok")
     .gte("published_at", windowStart)
+    .or(`latest_impressions.gte.${PERFORMANCE_RULES.views.relativeFloor},latest_likes.gte.${PERFORMANCE_RULES.likes.relativeFloor},latest_reposts.gte.${PERFORMANCE_RULES.reposts.relativeFloor}`)
     .textSearch("search_vector", term, { type: "websearch", config: "english" })
     .order("latest_impressions", { ascending: false, nullsFirst: false })
+    .order("latest_likes", { ascending: false, nullsFirst: false })
     .limit(8)));
   const authors = new Set<string>();
   return searches.flatMap((result) => (result.data ?? []).flatMap((row) => {
@@ -814,7 +817,7 @@ function rankRelevantSources(posts: QualifiedPerformanceSource[]): QualifiedPerf
 
 function liveRetrievalTimeoutMs(startedAt: number, minimumMs = 20_000): number | null {
   const remainingMs = 112_000 - (Date.now() - startedAt);
-  return remainingMs >= minimumMs ? Math.min(32_000, remainingMs) : null;
+  return remainingMs >= minimumMs ? Math.min(39_000, remainingMs) : null;
 }
 
 export function explicitlyRequestsSmallerCreators(prompt: string): boolean {
@@ -864,6 +867,15 @@ export function sanitizeXSearchQuery(raw: string): string {
     .trim();
   const words = cleaned.split(" ").filter(Boolean);
   return words.slice(0, 12).join(" ");
+}
+
+export function buildPrimaryDiscoveryQuery(coreSubject: string): string {
+  const subject = coreSubject
+    .replace(/^\s*(?:find|show me|study|analy[sz]e|research)\s+/i, "")
+    .replace(/^\s*(?:(?:standout|high[- ]performing|popular|viral|top|trending|emerging)\s+)?(?:posts|trends|topics|content ideas)\s+(?:about|on|for|in)\s+/i, "")
+    .replace(/\b(?:on (?:X|Twitter)|going viral|high[- ]engagement|strong engagement|that (?:are )?perform(?:ing|ed) well|right now)\b/gi, " ")
+    .replace(/(?:\s+(?:standout posts|high[- ]performing posts|content ideas|trends|examples|conversations|buzz|this week|today))+\s*$/i, "");
+  return sanitizeXSearchQuery(subject) || sanitizeXSearchQuery(coreSubject);
 }
 
 /**
@@ -1080,12 +1092,13 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   const liveUsageRowIds: string[] = [];
   const attemptedQueries = new Set<string>();
   const maxSearchRequests = 4;
-  const maxCreatorComparisons = 3;
   let retrievalRequests = 0;
   let liveSearchFailures = 0;
   let retrievalUnavailable = false;
   let relevanceUnavailable = false;
+  let relevanceChecked = false;
   let qualificationUnavailable = false;
+  let qualificationChecked = false;
   let rejectedIrrelevantCount = 0;
   let refinedSearchPerformed = false;
   let qualifiedSources: QualifiedPerformanceSource[] = [];
@@ -1116,6 +1129,9 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         timeoutMs,
         excludeLookupAuthors: checkedCreatorHandles,
       });
+      const uncheckedCount = result.diagnostics?.checkUnavailable ?? 0;
+      qualificationChecked ||= uncheckedCount < candidates.length;
+      qualificationUnavailable ||= uncheckedCount > 0;
       for (const author of result.lookupAuthors ?? []) checkedCreatorHandles.add(author.toLowerCase());
       for (const id of result.vetoedPostIds ?? []) performanceVetoedIds.add(id);
       performanceDiagnostics = result.diagnostics;
@@ -1275,6 +1291,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           const result = await evaluateSemanticRelevance({
             userPrompt: cleanPrompt, plan, candidates, roundNumber: round, ...usageContext,
           });
+          relevanceChecked = true;
           totalCostUsd += result.costUsd;
           rejectedIrrelevantCount += result.rejected.length;
           for (const source of result.accepted) topicalMatches.set(source.externalId, source);
@@ -1290,20 +1307,28 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         }
       }
 
-      const seedQueries = [...new Map(plan.initialQueries
+      const broadQuery = buildPrimaryDiscoveryQuery(plan.coreSubject);
+      const seedTerms = params.initialQueryOverride ? plan.initialQueries : [
+        broadQuery,
+        ...plan.initialQueries,
+        `${broadQuery} firsthand results`,
+        `${broadQuery} practical examples`,
+        `${broadQuery} experiences lessons`,
+      ];
+      const seedQueries = [...new Map(seedTerms
         .map((query) => sanitizeXSearchQuery(query))
         .filter(Boolean)
         .map((query) => [normalizeQueryForDedupe(query), query])).values()];
-      const firstRoundLimit = params.initialQueryOverride ? 1 : Math.min(3, Math.max(2, policy.initialSearchQueries));
+      const firstRoundLimit = params.initialQueryOverride ? 1 : 3;
       const initialQueries = seedQueries.slice(0, firstRoundLimit);
       const initial = await Promise.all(initialQueries.map((query, index) =>
-        callLiveSearch(query, 1, index === 0 || smallerCreatorsRequested)
+        callLiveSearch(query, 1, index === 1 || smallerCreatorsRequested)
       ));
       const evaluation = await checkTopicalRelevance(initial.flat(), 1);
       await qualifyCurrentSources(0);
 
       async function compareCreators(maxLookups: number) {
-        const timeoutMs = liveRetrievalTimeoutMs(startedAt);
+        const timeoutMs = liveRetrievalTimeoutMs(startedAt, 12_000);
         const hasUncheckedAbsoluteSource = qualifiedSources.some((source) =>
           source.performanceQualification.method === "absolute_threshold" &&
           !checkedCreatorHandles.has(source.authorUsername.toLowerCase())
@@ -1320,8 +1345,16 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         )
       );
       const initialComparisonAuthors = new Set(comparisonCandidates.map((source) => source.authorUsername.toLowerCase()));
-      const initialComparison = initialComparisonAuthors.size
-        ? compareCreators(Math.min(2, initialComparisonAuthors.size))
+      const needsAudienceAndAttribution = comparisonCandidates.some((source) =>
+        source.authorFollowersCount === null &&
+        parsePerformancePostLink(source.citationUrl)?.author === null &&
+        PERFORMANCE_METRICS.some((metric) =>
+          (getPerformanceCount(source, metric) ?? 0) >= PERFORMANCE_RULES[metric].absoluteFloor
+        )
+      );
+      const initialComparisonSlots = needsAudienceAndAttribution ? 2 : Math.min(2, initialComparisonAuthors.size);
+      const initialComparison = initialComparisonSlots
+        ? compareCreators(initialComparisonSlots)
         : Promise.resolve();
 
       if (hasEnoughEvidence(qualifiedSources) &&
@@ -1346,16 +1379,21 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           .slice(0, maxSearchRequests - retrievalRequests);
         const widenSearchForExamples = expansionWindowHours > requestedWindowHours &&
           !hasEnoughEvidence(qualifiedSources);
-        const mayUseArchivedLeads = !widenSearchForExamples && retrievalRequests > 0 &&
+        const followUpWindowHours = widenSearchForExamples ? expansionWindowHours : requestedWindowHours;
+        const mayUseArchivedLeads = retrievalRequests >= firstRoundLimit &&
           !params.forceLiveSearch && !params.initialQueryOverride &&
-          maxSearchRequests - retrievalRequests > 1 && !hasEnoughEvidence(qualifiedSources);
+          !hasEnoughEvidence(qualifiedSources);
         const archiveIds = mayUseArchivedLeads
-          ? await findArchivedResearchIds([plan.coreSubject, ...plan.dbSearchKeywords], windowStart, retrievedIds)
+          ? await findArchivedResearchIds(
+              [broadQuery, ...plan.dbSearchKeywords],
+              new Date(startedAt - followUpWindowHours * 3_600_000).toISOString(),
+              retrievedIds
+            )
           : [];
-        const useArchive = archiveIds.length >= 3 && alternates.length > 0;
+        const useArchive = archiveIds.length > 0;
         const expanded = await Promise.all(alternates.map((query, index) =>
-          useArchive && index === alternates.length - 1 && index > 0
-            ? callLiveSearch("", 2, smallerCreatorsRequested, archiveIds)
+          useArchive && index === alternates.length - 1
+            ? callLiveSearch("", 2, smallerCreatorsRequested, archiveIds, followUpWindowHours)
             : callLiveSearch(query, 2, index === 0 || smallerCreatorsRequested, [],
                 widenSearchForExamples && index === alternates.length - 1 ? expansionWindowHours : requestedWindowHours)
         ));
@@ -1364,6 +1402,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       await initialComparison;
       await qualifyCurrentSources(0);
 
+      const maxCreatorComparisons = hasEnoughEvidence(qualifiedSources) ? 3 : 4;
       const remainingComparisons = maxCreatorComparisons - creatorComparisonsReserved;
       if (!qualificationUnavailable && remainingComparisons > 0) {
         await compareCreators(remainingComparisons);
@@ -1626,26 +1665,38 @@ Use at most three items per section. Omit sections you cannot support. In keyDis
 
   let report: AdaptiveIntelligenceReport;
   if (!rawReport || !synthesis?.grounded) {
-    const liveUnavailable = retrievalUnavailable || liveSearchFailures > 0 ||
-      searchRounds.some((round) => round.outcome === "deduplicated");
-    const unavailable = canSynthesize || liveUnavailable || relevanceUnavailable || qualificationUnavailable;
-    const collectionSummary = needsFreshEvidence
-      ? `Grok found ${topicalMatches.size} relevant posts. ${rankedSources.length} had enough evidence of strong performance.`
-      : `This conversation has ${rankedSources.length} posts with enough evidence of strong performance.`;
-    const evidenceNote = relevanceUnavailable
-      ? "The relevance check could not be completed. Try again for sources that can support an answer."
-      : qualificationUnavailable
-        ? `${collectionSummary} The performance check could not be completed.`
-      : canSynthesize
-      ? "Grok found posts with supported performance evidence, but could not complete the analysis. You can inspect the original posts."
-      : liveUnavailable
-        ? `${collectionSummary} Some live searches did not complete.`
-        : `${collectionSummary} A full brief needs at least three qualifying posts from two authors.`;
+    const hasCompletedSearch = searchRounds.some((round) => round.outcome === "completed");
+    const liveBlocked = needsFreshEvidence && !hasCompletedSearch;
+    const relevanceBlocked = relevanceUnavailable && !relevanceChecked;
+    const qualificationBlocked = qualificationUnavailable && !qualificationChecked;
+    const unavailable = canSynthesize || liveBlocked || relevanceBlocked || qualificationBlocked;
+    const partialCoverage = !liveBlocked && (retrievalUnavailable || liveSearchFailures > 0 ||
+      searchRounds.some((round) => round.outcome === "deduplicated"));
+    const coverageNote = partialCoverage
+      ? " Some searches did not finish, so the results cover the searches that did."
+      : "";
+    const qualifiedCount = rankedSources.length;
+    const postCount = (count: number) => `${count} ${count === 1 ? "post" : "posts"}`;
+    const topicalNote = needsFreshEvidence
+      ? `Grok found ${topicalMatches.size} relevant ${topicalMatches.size === 1 ? "post" : "posts"}. `
+      : "";
+    const qualifiedNote = qualifiedCount === 0
+      ? "No posts met the evidence standard for strong performance."
+      : `${postCount(qualifiedCount)} had enough evidence of strong performance. A full brief needs at least three posts from two authors.`;
+    const evidenceNote = liveBlocked
+      ? "Grok couldn't complete a live search for this topic. Try again for checked examples."
+      : relevanceBlocked
+        ? "The searches returned some posts, but their relevance could not be checked."
+        : qualificationBlocked
+          ? `${topicalNote}The performance check could not be completed.`
+          : canSynthesize
+            ? "Grok found posts with evidence of strong performance, but could not complete the analysis. You can inspect the original posts."
+            : `${topicalNote}${qualifiedNote}`;
     report = {
       evidenceStatus: unavailable ? "unavailable" : "insufficient",
-      evidenceNote: `${evidenceNote}${expandedWindowNote}`,
+      evidenceNote: `${evidenceNote}${coverageNote}${expandedWindowNote}`,
       headline: unavailable && rankedSources.length === 0 ? "Research could not be completed" : "Limited performance evidence",
-      executiveSummary: `${evidenceNote}${expandedWindowNote}`,
+      executiveSummary: `${evidenceNote}${coverageNote}${expandedWindowNote}`,
       factVsAiNotice: "Linked sources are excerpts returned by Grok from public X posts.",
       keyDiscoveries: [],
       contentOpportunities: [],
@@ -1720,7 +1771,7 @@ Use at most three items per section. Omit sections you cannot support. In keyDis
         session_id: sessionId,
         turn_index: turnIndex,
         user_prompt: cleanPrompt,
-        intent_plan: plan,
+        intent_plan: performanceDiagnostics ? { ...plan, performanceDiagnostics } : plan,
         search_rounds: searchRounds,
         report,
         verified_sources: rankedSources,

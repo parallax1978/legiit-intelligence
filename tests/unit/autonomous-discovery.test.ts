@@ -276,7 +276,7 @@ describe("autonomous discovery guardrails", () => {
     vi.setSystemTime(new Date("2026-12-09T15:00:00.000Z"));
     const legacy = {
       id: "legacy",
-      briefing_type: "trending_now",
+      briefing_type: "content_opportunities",
       generated_at: "2026-12-09T14:59:00.000Z",
       structured_findings: { evidenceStatus: null },
     };
@@ -296,7 +296,7 @@ describe("autonomous discovery guardrails", () => {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
       upsert: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn(async () => ({ data: { key: "briefing_runtime_state_performance_v2" } })),
+      maybeSingle: vi.fn(async () => ({ data: { key: "briefing_runtime_state_performance_v3" } })),
     };
     const from = vi.fn((table: string) => {
       if (table === "intelligence_briefings") return briefings;
@@ -313,7 +313,7 @@ describe("autonomous discovery guardrails", () => {
 
     await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
     await expect(runAutonomousAgentCycle()).resolves.toMatchObject({
-      executedMission: "trending_now",
+      executedMission: "content_opportunities",
       skipReason: "insufficient_evidence",
     });
     expect(settings.upsert).toHaveBeenCalledOnce();

@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   from: vi.fn(),
   rpc: vi.fn(),
   searchPosts: vi.fn(),
+  batchLookupPosts: vi.fn(),
+  archiveRows: vi.fn(),
   chat: vi.fn(),
   qualify: vi.fn(),
   ingest: vi.fn(),
@@ -15,7 +17,7 @@ vi.mock("@/lib/supabase/server", () => ({
   createServiceRoleClient: () => ({ from: mocks.from, rpc: mocks.rpc }),
 }));
 vi.mock("@/lib/providers/registry", () => ({
-  getSocialDataProvider: () => ({ searchPosts: mocks.searchPosts }),
+  getSocialDataProvider: () => ({ searchPosts: mocks.searchPosts, batchLookupPosts: mocks.batchLookupPosts }),
 }));
 vi.mock("@/lib/discovery/query-claim", () => ({
   claimLiveSearchQuery: vi.fn(async () => ({ queryHash: "claim" })),
@@ -84,6 +86,8 @@ describe("live performance research flow", () => {
     vi.clearAllMocks();
     const live = buildLiveResult();
     mocks.searchPosts.mockResolvedValue(live);
+    mocks.batchLookupPosts.mockResolvedValue({ posts: [], profiles: [], usage });
+    mocks.archiveRows.mockResolvedValue({ data: [], error: null });
     mocks.rpc.mockResolvedValue({ error: null });
     mocks.from.mockImplementation((table: string) => {
       if (table !== "posts") throw new Error(`Unexpected read from ${table}`);
@@ -91,9 +95,10 @@ describe("live performance research flow", () => {
         select() { return chain; },
         eq() { return chain; },
         gte() { return chain; },
+        or() { return chain; },
         textSearch() { return chain; },
         order() { return chain; },
-        limit: async () => ({ data: [], error: null }),
+        limit: mocks.archiveRows,
       };
       return chain;
     });
@@ -137,9 +142,11 @@ describe("live performance research flow", () => {
     }));
 
     const result = await runAutonomousIntelligenceResearch({ prompt: "Find strong search ranking posts" });
+    expect(mocks.searchPosts.mock.calls[0]?.[0]).toBe("search rankings");
     expect(mocks.searchPosts).toHaveBeenCalledWith(
       "search rankings experiments", expect.objectContaining({ performanceGoal: "smaller_creators" }),
     );
+    expect(new Set(mocks.searchPosts.mock.calls.map(([query]) => query)).size).toBe(3);
     expect(result.report.evidenceStatus).toBe("grounded");
     expect(result.verifiedSources).toHaveLength(3);
     expect(result.reusedDbCount).toBe(0);
@@ -219,5 +226,42 @@ describe("live performance research flow", () => {
     expect(result.report.evidenceStatus).toBe("insufficient");
     expect(result.verifiedSources).toHaveLength(0);
     expect(mocks.ingest).not.toHaveBeenCalled();
+  });
+
+  it("uses the remaining retrieval slot to recheck a strong indexed lead and reports partial coverage", async () => {
+    const archiveId = "2130000000000011111";
+    mocks.searchPosts.mockRejectedValueOnce(new DOMException("Aborted", "TimeoutError"));
+    mocks.archiveRows.mockResolvedValue({
+      data: [{
+        external_id: archiveId,
+        canonical_url: `https://x.com/indexed/status/${archiveId}`,
+        profiles: { username: "indexed" },
+      }],
+      error: null,
+    });
+    mocks.qualify.mockResolvedValue({ qualified: [], usage: [] });
+    const result = await runAutonomousIntelligenceResearch({ prompt: "Find strong search ranking posts" });
+    expect(mocks.searchPosts).toHaveBeenCalledTimes(3);
+    expect(mocks.batchLookupPosts).toHaveBeenCalledOnce();
+    expect(mocks.batchLookupPosts).toHaveBeenCalledWith([archiveId], expect.objectContaining({ timeoutMs: 39_000 }));
+    expect(result.report.evidenceStatus).toBe("insufficient");
+    expect(result.report.evidenceNote).toContain("No posts met the evidence standard for strong performance.");
+    expect(result.report.evidenceNote).toContain("Some searches did not finish");
+  });
+
+  it("reserves two checks for one strongly measured post with unknown author and audience", async () => {
+    const sample = buildLiveResult();
+    const post = sample.posts[0]!;
+    const neutralUrl = `https://x.com/i/status/${post.externalId}`;
+    mocks.searchPosts.mockResolvedValue({
+      posts: [{ ...post, canonicalUrl: neutralUrl, provenance: { ...post.provenance, citationUrl: neutralUrl } }],
+      profiles: [{ ...sample.profiles[0], followersCount: null }],
+      usage,
+    });
+    mocks.qualify.mockResolvedValue({ qualified: [], usage: [] });
+    await runAutonomousIntelligenceResearch({ prompt: "Find strong search ranking posts" });
+    const comparisonCalls = mocks.qualify.mock.calls.filter(([, options]) => options.maxAuthorLookups > 0);
+    expect(comparisonCalls[0]?.[1].maxAuthorLookups).toBe(2);
+    expect(comparisonCalls.reduce((sum, [, options]) => sum + options.maxAuthorLookups, 0)).toBe(4);
   });
 });

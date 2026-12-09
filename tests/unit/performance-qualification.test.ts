@@ -201,7 +201,7 @@ describe("Exceptional performance qualification", () => {
 
   it("uses handle-scoped Grok only for a neutral citation needing author corroboration", async () => {
     const url = "https://x.com/i/status/2000000000000000000";
-    const source = target({ canonicalUrl: url, citationUrl: url });
+    const source = target({ canonicalUrl: url, citationUrl: url, authorFollowersCount: null });
     const baseline = () => qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 1, timeoutMs: 2_500 });
     getUserTimeline.mockResolvedValue({
       profile: { username: "example", followersCount: 1_000 },
@@ -260,7 +260,7 @@ describe("Exceptional performance qualification", () => {
     });
   });
 
-  it("requires a named exact-ID citation on the fallback recheck after a useful timeline omitted the target", async () => {
+  it("corroborates an independently returned neutral citation with exact ID, handle, and text", async () => {
     const url = "https://x.com/i/status/2000000000000000000";
     const source = target({ canonicalUrl: url, citationUrl: url });
     const otherPost = indexedPost(1, 100);
@@ -274,12 +274,12 @@ describe("Exceptional performance qualification", () => {
       }],
       usage: { requestCount: 1, estimatedCostUsd: 0.01 },
     });
-    const namedUrl = `https://x.com/example/status/${source.externalId}`;
     batchLookupPosts.mockResolvedValue({
       posts: [{
         externalId: source.externalId, authorUsername: "example",
-        canonicalUrl: namedUrl, provenance: { citationUrl: namedUrl },
+        canonicalUrl: url, provenance: { citationUrl: url }, text: source.text,
       }],
+      nativePostsFetched: 1,
       usage: { requestCount: 1, estimatedCostUsd: 0.01 },
     });
     const result = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 2 });
@@ -290,8 +290,58 @@ describe("Exceptional performance qualification", () => {
     expect(result.usage).toHaveLength(2);
     expect(result.qualified[0]?.canonicalUrl).toBe(url);
     expect(result.qualified[0]?.performanceQualification).toMatchObject({
-      authorVerification: "exact_id_named_citation", authorCitationUrl: namedUrl,
+      authorVerification: "exact_id_corroborated", authorCitationUrl: url,
+      authorCorroboration: { nativePostsFetched: 1, matchedTextChars: source.text.length },
     });
     expect(isQualifiedPerformanceSource(result.qualified[0]!)).toBe(true);
+  });
+
+  it("rejects exact-ID rechecks with missing native telemetry or a mismatching post, handle, or excerpt", async () => {
+    const url = "https://x.com/i/status/2000000000000000000";
+    const source = target({ canonicalUrl: url, citationUrl: url });
+    const post = {
+      externalId: source.externalId, authorUsername: "example",
+      canonicalUrl: url, provenance: { citationUrl: url }, text: source.text,
+    };
+    for (const [resultPost, nativePostsFetched] of [
+      [post, undefined],
+      [post, 0],
+      [{ ...post, externalId: "2000000000000000001" }, 1],
+      [{ ...post, authorUsername: "examples" }, 1],
+      [{ ...post, text: "A tangential, completely different post." }, 1],
+    ] as const) {
+      batchLookupPosts.mockResolvedValue({
+        posts: [resultPost], nativePostsFetched,
+        usage: { requestCount: 1, xPostsFetched: 1, estimatedCostUsd: 0.01 },
+      });
+      const result = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 1 });
+      expect(result.qualified).toEqual([]);
+      expect(result.diagnostics.authorUnverified).toBe(1);
+    }
+  });
+
+  it("runs a native audience lookup and direct neutral-post corroboration in the same two-slot pass", async () => {
+    const url = "https://x.com/i/status/2000000000000000000";
+    const source = target({ canonicalUrl: url, citationUrl: url, authorFollowersCount: null });
+    const profile = {
+      username: "example", followersCount: 1_000, observedAt: ago(0),
+      isProtected: false, provenance: { provider: "xai_grok" },
+    };
+    lookupProfileByUsername.mockResolvedValue({ profile, usage: { requestCount: 1, estimatedCostUsd: 0.01 } });
+    batchLookupPosts.mockResolvedValue({
+      posts: [{
+        externalId: source.externalId, authorUsername: "example",
+        canonicalUrl: url, provenance: { citationUrl: url }, text: source.text,
+      }],
+      nativePostsFetched: 1,
+      usage: { requestCount: 1, estimatedCostUsd: 0.01 },
+    });
+    const result = await qualifyExceptionalPerformance([source], { now, maxAuthorLookups: 2, timeoutMs: 18_000 });
+    expect(lookupProfileByUsername).toHaveBeenCalledWith("example", expect.objectContaining({ timeoutMs: 15_000 }));
+    expect(batchLookupPosts).toHaveBeenCalledTimes(1);
+    expect(getUserTimeline).not.toHaveBeenCalled();
+    expect(result.qualified[0]?.performanceQualification).toMatchObject({
+      method: "absolute_threshold", followers: 1_000, authorVerification: "exact_id_corroborated",
+    });
   });
 });

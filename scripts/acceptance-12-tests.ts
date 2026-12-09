@@ -30,25 +30,58 @@ async function postResearch(payload: Record<string, unknown>) {
 
 async function main() {
   const outcomes: TestOutcome[] = [];
+  const rawResults: Record<string, unknown> = {};
+  const healthBefore = await fetch(`${BASE}/api/health`).then((r) => r.json());
+  rawResults.healthBefore = healthBefore;
 
-  // TEST 8: Autonomous Background Intelligence Agents (run first so homepage briefings are live!)
-  console.log("Running TEST 8: Autonomous Background Intelligence Agents...");
+  // TEST 8: Autonomous Background Intelligence Agents + Background Discovery & Worker DB Expansion
+  console.log("Running TEST 8: Autonomous Background Intelligence Agents (Deep Intelligence)...");
   const agentResults: unknown[] = [];
+  let discoverResult: unknown = null;
+  let workerResult: unknown = null;
   if (CRON_SECRET) {
     for (const type of ["trending_now", "content_opportunities", "controversial_discussions"]) {
-      const r = await fetch(`${BASE}/api/cron/agents?type=${type}`, {
+      const started = Date.now();
+      const r = await fetch(`${BASE}/api/cron/agents?type=${type}&force=true`, {
         headers: { Authorization: `Bearer ${CRON_SECRET}` },
       });
-      const j = await r.json();
-      agentResults.push({ type, status: r.status, ok: j.ok, result: j.result });
+      const text = await r.text();
+      let j: Record<string, unknown> = {};
+      try {
+        j = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        j = { error: text.slice(0, 300) };
+      }
+      agentResults.push({
+        type,
+        status: r.status,
+        durationMs: Date.now() - started,
+        ok: j.ok,
+        result: j.result ?? j.error,
+      });
+      console.log(`  Agent ${type}: HTTP ${r.status} (${Date.now() - started}ms)`);
     }
+
+    // Trigger one bounded discovery + worker cycle to prove autonomous DB expansion
+    const dRes = await fetch(`${BASE}/api/cron/discover`, {
+      headers: { Authorization: `Bearer ${CRON_SECRET}` },
+    });
+    discoverResult = await dRes.json().catch(() => ({ status: dRes.status }));
+    const wRes = await fetch(`${BASE}/api/cron/worker`, {
+      headers: { Authorization: `Bearer ${CRON_SECRET}` },
+    });
+    workerResult = await wRes.json().catch(() => ({ status: wRes.status }));
   }
   const briefingsRes = await fetch(`${BASE}/api/intelligence/briefings`).then((r) => r.json());
   const activeBriefings = briefingsRes.briefings ?? [];
+  rawResults.agentResults = agentResults;
+  rawResults.discoverResult = discoverResult;
+  rawResults.workerResult = workerResult;
+  rawResults.activeBriefings = activeBriefings;
   outcomes.push({
     id: "TEST 8",
     name: "Autonomous background research without user initiation",
-    passed: activeBriefings.length >= 2,
+    passed: activeBriefings.length >= 3,
     details: {
       activeBriefingsCount: activeBriefings.length,
       briefingTypes: activeBriefings.map((b: { briefing_type: string; title: string }) => ({
@@ -56,6 +89,8 @@ async function main() {
         title: b.title,
       })),
       agentRuns: agentResults,
+      discoverResult,
+      workerResult,
     },
   });
 
@@ -300,11 +335,61 @@ async function main() {
     },
   });
 
+  rawResults.seoRes = seoRes;
+  rawResults.seoFollowSession = seoFollowSession;
+  rawResults.aiTurn1 = aiTurn1;
+  rawResults.aiTurn2 = aiTurn2;
+  rawResults.aiTurn3 = aiTurn3;
+  rawResults.refineRes = refineRes;
+  rawResults.healthAfter = health;
+
+  // Verify shared semantic cache reuse on an equivalent phrasing of aiTurn1 ($0.00 hit)
+  console.log("Verifying shared semantic cache reuse...");
+  const cacheCheck = await postResearch({
+    prompt: "Can you show me what controversial opinions about AI are going viral on X right now",
+  });
+  rawResults.cacheCheck = {
+    status: cacheCheck.status,
+    servedFromCache: cacheCheck.json.servedFromCache,
+    xaiCostUsd: cacheCheck.json.xaiCostUsd,
+    durationMs: cacheCheck.json.durationMs,
+    verifiedSourcesCount: (cacheCheck.json.verifiedSources ?? []).length,
+  };
+
+  if (process.env.ACCEPTANCE_OUTPUT_FILE) {
+    fs.writeFileSync(
+      process.env.ACCEPTANCE_OUTPUT_FILE,
+      JSON.stringify({ outcomes, rawResults }, null, 2)
+    );
+  }
+
   console.log("\n================ 12 MANDATORY ACCEPTANCE TEST RESULTS ================");
   for (const o of outcomes) {
     console.log(`[${o.passed ? "PASS" : "FAIL"}] ${o.id}: ${o.name}`);
     console.log(JSON.stringify(o.details, null, 2));
   }
+  console.log("\nCOST & LATENCY SUMMARY:");
+  console.log(
+    JSON.stringify(
+      {
+        seoResearch: { costUsd: seoRes.json.xaiCostUsd, ms: seoRes.json.durationMs, status: seoRes.status },
+        seoDbReuse: { costUsd: seoFollowSession.json.xaiCostUsd, ms: seoFollowSession.json.durationMs, reusedDb: seoFollowSession.json.reusedDbCount },
+        aiTurn1: { costUsd: aiTurn1.json.xaiCostUsd, ms: aiTurn1.json.durationMs, status: aiTurn1.status },
+        aiTurn2: { costUsd: aiTurn2.json.xaiCostUsd, ms: aiTurn2.json.durationMs, status: aiTurn2.status },
+        aiTurn3: { costUsd: aiTurn3.json.xaiCostUsd, ms: aiTurn3.json.durationMs, status: aiTurn3.status },
+        refinement: { costUsd: refineRes.json.xaiCostUsd, ms: refineRes.json.durationMs, status: refineRes.status },
+        semanticCacheCheck: rawResults.cacheCheck,
+        dbGrowth: {
+          postsBefore: healthBefore?.coverage?.activePosts,
+          postsAfter: health?.coverage?.activePosts,
+          creatorsBefore: healthBefore?.coverage?.activeCreators,
+          creatorsAfter: health?.coverage?.activeCreators,
+        },
+      },
+      null,
+      2
+    )
+  );
   const failed = outcomes.filter((o) => !o.passed);
   console.log(`\nSUMMARY: ${outcomes.length - failed.length}/${outcomes.length} PASSED`);
   if (failed.length > 0) process.exit(1);

@@ -66,8 +66,8 @@ export default async function HomePage() {
                 Recent Exceptional Posts in Our Knowledge Base
               </h2>
               <p className="text-xs sm:text-sm text-[#475467] dark:text-[#98A2B3]">
-                Verified public English X posts discovered autonomously by Grok{" "}
-                <code>x_search</code> — every post links directly to its original source on x.com.
+                Verified public English X posts discovered autonomously — every post links directly
+                to its original source on X.
               </p>
             </div>
             <div className="flex items-center gap-4 text-xs font-medium">

@@ -8,23 +8,40 @@ import type {
   UserBusinessContext,
 } from "@/lib/intelligence/types";
 
+const PieceItemSchema = z.object({
+  platform: z.unknown().transform((v) => String(v ?? "X").trim().slice(0, 60)),
+  format: z.unknown().transform((v) => String(v ?? "Original post").trim().slice(0, 80)),
+  title: z.unknown().transform((v) => String(v ?? "Original Idea").trim().slice(0, 180)),
+  hook: z.unknown().transform((v) => String(v ?? "").trim().slice(0, 320)),
+  body: z.unknown().transform((v) => String(v ?? "").trim().slice(0, 3500)),
+  whyItFitsResearch: z.unknown().transform((v) => String(v ?? "").trim().slice(0, 420)),
+  inspiredBySourceUrls: z.unknown().transform((v) => {
+    if (Array.isArray(v)) {
+      return v
+        .map((u) => (typeof u === "string" ? u.trim() : ""))
+        .filter((u) => u.startsWith("http"))
+        .slice(0, 5);
+    }
+    if (typeof v === "string" && v.trim().startsWith("http")) {
+      return [v.trim()];
+    }
+    return [];
+  }),
+});
+
 const GeneratedPiecesSchema = z.object({
-  pieces: z
-    .array(
-      z.object({
-        platform: z.string().transform((s) => s.slice(0, 60)),
-        format: z.string().transform((s) => s.slice(0, 80)),
-        title: z.string().transform((s) => s.slice(0, 180)),
-        hook: z.string().transform((s) => s.slice(0, 320)),
-        body: z.string().transform((s) => s.slice(0, 3500)),
-        whyItFitsResearch: z.string().transform((s) => s.slice(0, 420)),
-        inspiredBySourceUrls: z
-          .array(z.string())
-          .optional()
-          .transform((arr) => (arr ?? []).slice(0, 5)),
-      })
-    )
-    .max(20),
+  pieces: z.unknown().transform((val) => {
+    const arr = Array.isArray(val) ? val : [];
+    const out: z.infer<typeof PieceItemSchema>[] = [];
+    for (const item of arr) {
+      const parsed = PieceItemSchema.safeParse(item);
+      if (parsed.success && parsed.data.body.length > 0) {
+        out.push(parsed.data);
+        if (out.length >= 20) break;
+      }
+    }
+    return out;
+  }),
 });
 
 /**
@@ -84,6 +101,7 @@ Objectives: ${params.businessContext.contentObjectives || "Not specified"}`
     agentType: params.agentType,
     schema: GeneratedPiecesSchema,
     temperature: 0.55,
+    maxTokens: 2800,
     systemPrompt: `You are Legiit Intelligence's original content strategist powered by Grok.
 STRICT RULES:
 - Generate ${boundedCount} GENUINELY ORIGINAL ${params.contentFormat} pieces tailored specifically for ${params.targetPlatform}.

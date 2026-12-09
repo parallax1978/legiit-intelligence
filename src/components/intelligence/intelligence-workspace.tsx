@@ -36,11 +36,11 @@ const STARTER_PROMPTS = [
 ];
 
 const RESEARCH_STAGES = [
-  "Interpreting research objective & exclusion criteria...",
-  "Querying existing knowledge base & launching parallel Grok x_search...",
-  "Running strict semantic relevance filter to reject off-topic noise...",
-  "Evaluating coverage & running adaptive refinement if needed...",
-  "Synthesizing structured intelligence report & actionable opportunities...",
+  "Interpreting your objective & building strict relevance rules...",
+  "Investigating live X discussions & checking verified knowledge base...",
+  "Filtering out off-topic posts, spam, and tangential mentions...",
+  "Checking evidence depth & running adaptive refinement if needed...",
+  "Synthesizing structured intelligence & actionable content opportunities...",
 ];
 
 const LOCAL_BIZ_KEY = "legiit_intelligence_business_profile_v1";
@@ -409,8 +409,8 @@ export function IntelligenceWorkspace({
         </div>
       )}
 
-      {/* Multi-Step Live Research Progress Banner */}
-      {loading && (
+      {/* Multi-Step Live Research Progress Banner (initial turn) */}
+      {loading && turns.length === 0 && (
         <div className="max-w-4xl mx-auto surface-card rounded-2xl p-6 space-y-4 border-[#8A12DC]/40">
           <div className="flex items-center gap-3">
             <Loader2 className="h-5 w-5 animate-spin text-[#8A12DC] dark:text-[#F472C4]" />
@@ -438,15 +438,76 @@ export function IntelligenceWorkspace({
 
       {/* Active Conversational Intelligence Thread */}
       {turns.length > 0 && (
-        <section className="max-w-4xl mx-auto space-y-8" ref={bottomRef}>
-          {turns.map((t) => (
-            <IntelligenceReportView
-              key={t.turnId}
-              turn={t}
-              businessContext={biz}
-              onAskFollowUp={(q) => void executeResearch(q)}
-            />
+        <section className="max-w-4xl mx-auto space-y-8">
+          {turns.map((t, idx) => (
+            <div key={t.turnId} ref={idx === turns.length - 1 ? bottomRef : undefined}>
+              <IntelligenceReportView
+                turn={t}
+                businessContext={biz}
+                onAskFollowUp={(q) => void executeResearch(q)}
+              />
+            </div>
           ))}
+
+          {/* Multi-Step Progress Banner during Follow-Up Turn */}
+          {loading && (
+            <div className="surface-card rounded-2xl p-6 space-y-4 border-[#8A12DC]/40">
+              <div className="flex items-center gap-3">
+                <Loader2 className="h-5 w-5 animate-spin text-[#8A12DC] dark:text-[#F472C4]" />
+                <div>
+                  <div className="text-sm font-semibold text-[#101828] dark:text-white">
+                    Investigating your follow-up question...
+                  </div>
+                  <div className="text-xs text-[#8A12DC] dark:text-[#F472C4]">
+                    {RESEARCH_STAGES[stageIdx]}
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {RESEARCH_STAGES.map((_, i) => (
+                  <div
+                    key={i}
+                    className={`h-1.5 rounded-full transition-colors ${
+                      i <= stageIdx ? "brand-gradient" : "bg-[#E4E7EC] dark:bg-[#2B3648]"
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Bottom Conversational Follow-Up Bar */}
+          {!loading && (
+            <div className="surface-card rounded-2xl p-4 sm:p-5 border-[#8A12DC]/25 shadow-sm space-y-3">
+              <div className="text-xs font-semibold text-[#8A12DC] dark:text-[#F472C4]">
+                Continue this research conversation (context &amp; verified sources preserved)
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void executeResearch(prompt);
+                }}
+                className="flex flex-col sm:flex-row gap-2.5"
+              >
+                <input
+                  id="bottom-followup-input"
+                  type="text"
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  placeholder="Ask a follow-up (e.g. 'Investigate the second topic deeper' or 'Write 5 original Facebook posts from this')..."
+                  className="flex-1 rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] px-4 py-2.5 text-sm text-[#101828] dark:text-white placeholder:text-[#98A2B3] focus:outline-none focus:ring-2 focus:ring-[#8A12DC]"
+                />
+                <button
+                  type="submit"
+                  disabled={!prompt.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl brand-gradient px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  <Send className="h-4 w-4" />
+                  Ask Follow-Up
+                </button>
+              </form>
+            </div>
+          )}
         </section>
       )}
 

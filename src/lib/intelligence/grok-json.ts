@@ -191,9 +191,6 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
     costInUsdTicks: payload.usage?.cost_in_usd_ticks,
   });
 
-  const parsedJson = extractJsonObject(rawContent);
-  const validated = params.schema.parse(parsedJson);
-
   if (db) {
     try {
       await db.from("provider_usage").insert({
@@ -217,24 +214,31 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
         session_id: params.sessionId ?? null,
         agent_type: params.agentType ?? null,
       });
-
-      if (params.cacheKey) {
-        await db.from("ai_classification_cache").upsert(
-          {
-            content_hash: params.cacheKey.contentHash,
-            model_name: model,
-            prompt_version: params.cacheKey.promptVersion,
-            task_type: params.cacheKey.taskType,
-            result: validated as Record<string, unknown>,
-            tokens_in: tokensIn,
-            tokens_out: tokensOut,
-            estimated_cost_usd: cost.estimatedCostUsd,
-          },
-          { onConflict: "content_hash,model_name,prompt_version,task_type" }
-        );
-      }
     } catch {
       // Never block research on telemetry insert
+    }
+  }
+
+  const parsedJson = extractJsonObject(rawContent);
+  const validated = params.schema.parse(parsedJson);
+
+  if (db && params.cacheKey) {
+    try {
+      await db.from("ai_classification_cache").upsert(
+        {
+          content_hash: params.cacheKey.contentHash,
+          model_name: model,
+          prompt_version: params.cacheKey.promptVersion,
+          task_type: params.cacheKey.taskType,
+          result: validated as Record<string, unknown>,
+          tokens_in: tokensIn,
+          tokens_out: tokensOut,
+          estimated_cost_usd: cost.estimatedCostUsd,
+        },
+        { onConflict: "content_hash,model_name,prompt_version,task_type" }
+      );
+    } catch {
+      // Never block research on cache upsert
     }
   }
 

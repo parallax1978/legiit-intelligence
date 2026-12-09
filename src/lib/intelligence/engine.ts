@@ -61,260 +61,272 @@ const ALL_SECTIONS: ReportSectionKey[] = [
   "original_content",
 ];
 
+function coerceStr(val: unknown, maxLen: number, fallback = ""): string {
+  if (typeof val === "string") return val.trim().slice(0, maxLen) || fallback;
+  if (Array.isArray(val)) {
+    const joined = val
+      .map((v) => (typeof v === "string" ? v.trim() : v != null ? String(v) : ""))
+      .filter(Boolean)
+      .join("; ");
+    return joined.slice(0, maxLen) || fallback;
+  }
+  if (typeof val === "number" || typeof val === "boolean") {
+    return String(val).slice(0, maxLen);
+  }
+  return fallback;
+}
+
+function coerceStrList(val: unknown, maxItems: number, maxItemLen: number, splitCommas = true): string[] {
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => coerceStr(item, maxItemLen))
+      .filter((s) => s.length > 0)
+      .slice(0, maxItems);
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return [];
+    const parts = splitCommas
+      ? trimmed.split(/[,;\n]+/).map((s) => s.trim())
+      : trimmed.split(/\n+/).map((s) => s.trim());
+    return parts
+      .map((s) => s.slice(0, maxItemLen))
+      .filter((s) => s.length > 0)
+      .slice(0, maxItems);
+  }
+  return [];
+}
+
+function coerceUrlList(val: unknown, maxItems: number): string[] {
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter((s) => s.startsWith("http"))
+      .slice(0, maxItems);
+  }
+  if (typeof val === "string" && val.trim().startsWith("http")) {
+    return val
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.startsWith("http"))
+      .slice(0, maxItems);
+  }
+  return [];
+}
+
+function coerceBool(val: unknown, fallback = false): boolean {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (lower === "true" || lower === "yes" || lower === "1") return true;
+    if (lower === "false" || lower === "no" || lower === "0") return false;
+  }
+  if (typeof val === "number") return val !== 0;
+  return fallback;
+}
+
+function resilientArray<T extends z.ZodTypeAny>(itemSchema: T, maxItems: number) {
+  return z.unknown().transform((val): z.infer<T>[] => {
+    const rawItems = Array.isArray(val)
+      ? val
+      : val && typeof val === "object"
+        ? [val]
+        : [];
+    const out: z.infer<T>[] = [];
+    for (const item of rawItems) {
+      const parsed = itemSchema.safeParse(item);
+      if (parsed.success) {
+        out.push(parsed.data);
+        if (out.length >= maxItems) break;
+      }
+    }
+    return out;
+  });
+}
+
+const zStr = (maxLen: number, fallback = "") =>
+  z.unknown().transform((v) => coerceStr(v, maxLen, fallback));
+
 const IntentPlanSchema = z.object({
-  objectiveType: z
-    .string()
-    .transform((s) =>
-      OBJECTIVE_TYPES.includes(s as ResearchObjectiveType)
-        ? (s as ResearchObjectiveType)
-        : "general_intelligence"
-    ),
-  coreSubject: z.string().transform((s) => s.trim().slice(0, 140)),
-  subtopics: z
-    .array(z.string().transform((s) => s.trim().slice(0, 80)))
-    .optional()
-    .transform((arr) => (arr ?? []).slice(0, 6)),
-  entities: z
-    .array(z.string().transform((s) => s.trim().slice(0, 80)))
-    .optional()
-    .transform((arr) => (arr ?? []).slice(0, 6)),
-  strictInclusionCriteria: z.string().transform((s) => s.trim().slice(0, 320)),
-  explicitExclusionCriteria: z.string().transform((s) => s.trim().slice(0, 320)),
+  objectiveType: z.unknown().transform((v) => {
+    const s = coerceStr(v, 50);
+    return OBJECTIVE_TYPES.includes(s as ResearchObjectiveType)
+      ? (s as ResearchObjectiveType)
+      : "general_intelligence";
+  }),
+  coreSubject: zStr(140, "General X research"),
+  subtopics: z.unknown().transform((v) => coerceStrList(v, 6, 80)),
+  entities: z.unknown().transform((v) => coerceStrList(v, 6, 80)),
+  strictInclusionCriteria: zStr(320, "Posts genuinely centered on the requested subject."),
+  explicitExclusionCriteria: zStr(320, "Hashtag spam, off-topic promos, and unrelated niches."),
   initialQueries: z
-    .array(z.string().transform((s) => s.trim().slice(0, 140)))
-    .optional()
-    .transform((arr) => (arr ?? []).filter((q) => q.length >= 2).slice(0, 3)),
+    .unknown()
+    .transform((v) => coerceStrList(v, 3, 140, false).filter((q) => q.length >= 2)),
   dbSearchKeywords: z
-    .array(z.string().transform((s) => s.trim().slice(0, 60)))
-    .optional()
-    .transform((arr) => (arr ?? []).filter((k) => k.length >= 2).slice(0, 5)),
-  targetSections: z
-    .array(z.string())
-    .optional()
-    .transform((arr) =>
-      (arr ?? ["key_discoveries", "recurring_narratives", "content_opportunities"])
-        .filter((s): s is ReportSectionKey => ALL_SECTIONS.includes(s as ReportSectionKey))
-        .slice(0, 8)
-    ),
-  needsFreshLiveSearch: z.boolean().optional().default(true),
-  preferUnknownCreators: z.boolean().optional().default(false),
-  requestedOriginalContentCount: z
-    .union([z.number(), z.string(), z.null()])
-    .optional()
-    .transform((v) => {
-      const n = Number(v ?? 0);
-      return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 20) : 0;
-    }),
-  requestedTargetPlatform: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((s) => (s && s.trim() ? s.trim().slice(0, 50) : null)),
-  strategySummary: z.string().transform((s) => s.trim().slice(0, 360)),
+    .unknown()
+    .transform((v) => coerceStrList(v, 5, 60).filter((k) => k.length >= 2)),
+  targetSections: z.unknown().transform((v) => {
+    const filtered = coerceStrList(v, 10, 50).filter((s): s is ReportSectionKey =>
+      ALL_SECTIONS.includes(s as ReportSectionKey)
+    );
+    return filtered.length > 0
+      ? filtered.slice(0, 8)
+      : (["key_discoveries", "recurring_narratives", "content_opportunities"] as ReportSectionKey[]);
+  }),
+  needsFreshLiveSearch: z.unknown().transform((v) => coerceBool(v, true)),
+  preferUnknownCreators: z.unknown().transform((v) => coerceBool(v, false)),
+  requestedOriginalContentCount: z.unknown().transform((v) => {
+    const n = Number(v ?? 0);
+    return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 20) : 0;
+  }),
+  requestedTargetPlatform: z.unknown().transform((v) => {
+    const s = coerceStr(v, 50);
+    return s.length > 0 ? s : null;
+  }),
+  strategySummary: zStr(360, "Targeted multi-step X intelligence investigation."),
+});
+
+const RelevanceEvalItemSchema = z.object({
+  externalId: z.unknown().transform((v) => String(v ?? "").trim()),
+  relevanceLevel: z.unknown().transform((v) => {
+    const s = coerceStr(v, 24).toLowerCase();
+    return ["central", "supporting", "tangential", "irrelevant"].includes(s)
+      ? (s as "central" | "supporting" | "tangential" | "irrelevant")
+      : "irrelevant";
+  }),
+  relevanceScore: z
+    .unknown()
+    .transform((v) => Math.max(0, Math.min(100, Math.round(Number(v) || 0)))),
+  satisfiesObjective: z.unknown().transform((v) => coerceBool(v, false)),
+  reason: zStr(220, "Evaluated against relevance criteria."),
 });
 
 const RelevanceBatchSchema = z.object({
-  evaluations: z.array(
-    z.object({
-      externalId: z.string(),
-      relevanceLevel: z
-        .string()
-        .transform((v) =>
-          ["central", "supporting", "tangential", "irrelevant"].includes(v)
-            ? (v as "central" | "supporting" | "tangential" | "irrelevant")
-            : "irrelevant"
-        ),
-      relevanceScore: z
-        .union([z.number(), z.string()])
-        .transform((v) => Math.max(0, Math.min(100, Math.round(Number(v) || 0)))),
-      satisfiesObjective: z.boolean().optional().default(false),
-      reason: z.string().transform((s) => s.trim().slice(0, 220)),
-    })
-  ),
-  shouldRefineSearch: z.boolean().optional().default(false),
-  refinementReason: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((s) => (s ? s.trim().slice(0, 240) : "")),
-  refinedQuery: z
-    .string()
-    .nullable()
-    .optional()
-    .transform((s) => (s ? s.trim().slice(0, 140) : "")),
+  evaluations: resilientArray(RelevanceEvalItemSchema, 30),
+  shouldRefineSearch: z.unknown().transform((v) => coerceBool(v, false)),
+  refinementReason: zStr(240, ""),
+  refinedQuery: zStr(140, ""),
+});
+
+const KeyDiscoveryItemSchema = z.object({
+  finding: zStr(280),
+  observedEvidence: zStr(360),
+  aiInterpretation: zStr(360),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 5)),
+});
+
+const EmergingTopicItemSchema = z.object({
+  topic: zStr(160),
+  momentumSignal: zStr(260),
+  whyNow: zStr(260),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 4)),
+});
+
+const RecurringNarrativeItemSchema = z.object({
+  theme: zStr(180),
+  independentAuthors: z
+    .unknown()
+    .transform((v) =>
+      coerceStrList(v, 8, 40).map((s) => s.replace(/^@/, "").trim()).filter(Boolean)
+    ),
+  patternSummary: zStr(360),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 5)),
+});
+
+const WinningHookItemSchema = z.object({
+  hookPattern: zStr(200),
+  exampleAngle: zStr(260),
+  whyItWorks: zStr(280),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 4)),
+});
+
+const ControversialOpinionItemSchema = z.object({
+  debate: zStr(200),
+  dominantViewpoint: zStr(260),
+  contrarianViewpoint: zStr(260),
+  whyItSparksDebate: zStr(260),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 4)),
+});
+
+const AudienceFrustrationItemSchema = z.object({
+  frustration: zStr(220),
+  whoFeelsIt: zStr(140),
+  evidenceSummary: zStr(300),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 4)),
+});
+
+const FrequentQuestionItemSchema = z.object({
+  question: zStr(220),
+  context: zStr(260),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 4)),
+});
+
+const SuccessfulFormatItemSchema = z.object({
+  format: zStr(140),
+  whyEffective: zStr(280),
+  sourceUrls: z.unknown().transform((v) => coerceUrlList(v, 4)),
+});
+
+const NotableCreatorItemSchema = z.object({
+  username: z.unknown().transform((v) => coerceStr(v, 40).replace(/^@/, "").trim()),
+  displayName: z.unknown().transform((v) => {
+    const s = coerceStr(v, 80);
+    return s || null;
+  }),
+  isLesserKnown: z.unknown().transform((v) => coerceBool(v, false)),
+  whyNotable: zStr(280),
+});
+
+const ContentOpportunityItemSchema = z.object({
+  proposedTopic: zStr(180),
+  intendedAudience: zStr(160),
+  suggestedHook: zStr(280),
+  recommendedFormat: zStr(120),
+  whyOpportunityExists: zStr(360),
+  supportingResearch: zStr(360),
+  lifecycleStage: z.unknown().transform((v) => {
+    const s = coerceStr(v, 24).toLowerCase();
+    return ["emerging", "established", "declining"].includes(s)
+      ? (s as "emerging" | "established" | "declining")
+      : "emerging";
+  }),
+  supportingSourceUrls: z.unknown().transform((v) => coerceUrlList(v, 5)),
 });
 
 const ReportSchema = z.object({
-  headline: z.string().transform((s) => s.trim().slice(0, 180)),
-  executiveSummary: z.string().transform((s) => s.trim().slice(0, 1600)),
-  factVsAiNotice: z
-    .string()
-    .nullish()
-    .transform(
-      (s) =>
-        s?.trim().slice(0, 300) ||
-        "Observed facts, quotes, and numerical metrics come directly from verified public X posts retrieved via xAI Grok x_search. Qualitative explanations, patterns, and recommendations are AI assessments."
-    ),
-  keyDiscoveries: z
-    .array(
-      z.object({
-        finding: z.string().transform((s) => s.trim().slice(0, 280)),
-        observedEvidence: z.string().transform((s) => s.trim().slice(0, 360)),
-        aiInterpretation: z.string().transform((s) => s.trim().slice(0, 360)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 5)),
-      })
-    )
-    .nullish()
-    .transform((a) => (a ?? []).slice(0, 6)),
-  emergingTopics: z
-    .array(
-      z.object({
-        topic: z.string().transform((s) => s.trim().slice(0, 160)),
-        momentumSignal: z.string().transform((s) => s.trim().slice(0, 260)),
-        whyNow: z.string().transform((s) => s.trim().slice(0, 260)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 4)),
-      })
-    )
-    .nullish(),
-  recurringNarratives: z
-    .array(
-      z.object({
-        theme: z.string().transform((s) => s.trim().slice(0, 180)),
-        independentAuthors: z
-          .array(z.string().transform((s) => s.replace(/^@/, "").trim().slice(0, 40)))
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 8)),
-        patternSummary: z.string().transform((s) => s.trim().slice(0, 360)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 5)),
-      })
-    )
-    .nullish(),
-  winningHooks: z
-    .array(
-      z.object({
-        hookPattern: z.string().transform((s) => s.trim().slice(0, 200)),
-        exampleAngle: z.string().transform((s) => s.trim().slice(0, 260)),
-        whyItWorks: z.string().transform((s) => s.trim().slice(0, 280)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 4)),
-      })
-    )
-    .nullish(),
-  controversialOpinions: z
-    .array(
-      z.object({
-        debate: z.string().transform((s) => s.trim().slice(0, 200)),
-        dominantViewpoint: z.string().transform((s) => s.trim().slice(0, 260)),
-        contrarianViewpoint: z.string().transform((s) => s.trim().slice(0, 260)),
-        whyItSparksDebate: z.string().transform((s) => s.trim().slice(0, 260)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 4)),
-      })
-    )
-    .nullish(),
-  audienceFrustrations: z
-    .array(
-      z.object({
-        frustration: z.string().transform((s) => s.trim().slice(0, 220)),
-        whoFeelsIt: z.string().transform((s) => s.trim().slice(0, 140)),
-        evidenceSummary: z.string().transform((s) => s.trim().slice(0, 300)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 4)),
-      })
-    )
-    .nullish(),
-  frequentQuestions: z
-    .array(
-      z.object({
-        question: z.string().transform((s) => s.trim().slice(0, 220)),
-        context: z.string().transform((s) => s.trim().slice(0, 260)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 4)),
-      })
-    )
-    .nullish(),
-  successfulFormats: z
-    .array(
-      z.object({
-        format: z.string().transform((s) => s.trim().slice(0, 140)),
-        whyEffective: z.string().transform((s) => s.trim().slice(0, 280)),
-        sourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 4)),
-      })
-    )
-    .nullish(),
-  notableCreators: z
-    .array(
-      z.object({
-        username: z.string().transform((s) => s.replace(/^@/, "").trim().slice(0, 40)),
-        displayName: z.string().nullish().transform((s) => s ?? null),
-        isLesserKnown: z.boolean().nullish().transform((b) => Boolean(b)),
-        whyNotable: z.string().transform((s) => s.trim().slice(0, 280)),
-      })
-    )
-    .nullish(),
+  headline: zStr(180, "Live X Intelligence Report"),
+  executiveSummary: zStr(1600, "Intelligence summary synthesized from verified public X posts."),
+  factVsAiNotice: zStr(
+    300,
+    "Observed facts, quotes, and numerical metrics come directly from verified public X posts retrieved via xAI Grok x_search. Qualitative explanations, patterns, and recommendations are AI assessments."
+  ),
+  keyDiscoveries: resilientArray(KeyDiscoveryItemSchema, 6),
+  emergingTopics: resilientArray(EmergingTopicItemSchema, 5),
+  recurringNarratives: resilientArray(RecurringNarrativeItemSchema, 5),
+  winningHooks: resilientArray(WinningHookItemSchema, 5),
+  controversialOpinions: resilientArray(ControversialOpinionItemSchema, 5),
+  audienceFrustrations: resilientArray(AudienceFrustrationItemSchema, 5),
+  frequentQuestions: resilientArray(FrequentQuestionItemSchema, 5),
+  successfulFormats: resilientArray(SuccessfulFormatItemSchema, 5),
+  notableCreators: resilientArray(NotableCreatorItemSchema, 8),
   performanceEvidence: z
-    .object({
-      observedHighlights: z
-        .array(z.string().transform((s) => s.trim().slice(0, 260)))
-        .nullish()
-        .transform((a) => (a ?? []).slice(0, 5)),
-      unavailableMetricsNote: z.string().nullish().transform((s) => (s ?? "Unobserved numerical metrics remain Unavailable.").trim().slice(0, 260)),
-      whyContentPerformedAiAssessment: z.string().nullish().transform((s) => (s ?? "").trim().slice(0, 500)),
-    })
-    .nullish(),
-  contentOpportunities: z
-    .array(
-      z.object({
-        proposedTopic: z.string().transform((s) => s.trim().slice(0, 180)),
-        intendedAudience: z.string().transform((s) => s.trim().slice(0, 160)),
-        suggestedHook: z.string().transform((s) => s.trim().slice(0, 280)),
-        recommendedFormat: z.string().transform((s) => s.trim().slice(0, 120)),
-        whyOpportunityExists: z.string().transform((s) => s.trim().slice(0, 360)),
-        supportingResearch: z.string().transform((s) => s.trim().slice(0, 360)),
-        lifecycleStage: z
-          .string()
-          .nullish()
-          .transform((v) =>
-            ["emerging", "established", "declining"].includes((v ?? "").toLowerCase())
-              ? ((v ?? "").toLowerCase() as "emerging" | "established" | "declining")
-              : "emerging"
-          ),
-        supportingSourceUrls: z
-          .array(z.string())
-          .nullish()
-          .transform((a) => (a ?? []).slice(0, 5)),
-      })
-    )
-    .nullish()
-    .transform((a) => (a ?? []).slice(0, 6)),
-  followUpSuggestions: z
-    .array(z.string().transform((s) => s.trim().slice(0, 160)))
-    .nullish()
-    .transform((a) => (a ?? []).slice(0, 4)),
-  futureResearchLeads: z
-    .array(z.string().transform((s) => s.trim().slice(0, 140)))
-    .nullish()
-    .transform((a) => (a ?? []).slice(0, 4)),
+    .unknown()
+    .transform((v) => {
+      if (!v || typeof v !== "object") return undefined;
+      const obj = v as Record<string, unknown>;
+      return {
+        observedHighlights: coerceStrList(obj.observedHighlights, 5, 260, false),
+        unavailableMetricsNote: coerceStr(
+          obj.unavailableMetricsNote,
+          260,
+          "Unobserved numerical metrics remain Unavailable."
+        ),
+        whyContentPerformedAiAssessment: coerceStr(obj.whyContentPerformedAiAssessment, 500, ""),
+      };
+    }),
+  contentOpportunities: resilientArray(ContentOpportunityItemSchema, 6),
+  followUpSuggestions: z.unknown().transform((v) => coerceStrList(v, 4, 160, false)),
+  futureResearchLeads: z.unknown().transform((v) => coerceStrList(v, 4, 140, false)),
 });
 
 function buildShareSlug(title: string): string {
@@ -554,6 +566,7 @@ async function evaluateSemanticRelevance(params: {
     agentType: params.agentType,
     schema: RelevanceBatchSchema,
     temperature: 0.05,
+    maxTokens: 1400,
     systemPrompt: `You are Legiit Intelligence's strict Semantic Relevance Gate.
 Your ONLY job is to separate genuinely relevant, high-signal posts from off-topic, tangential, hashtag-stuffed, spam, or job-listing noise BEFORE ranking or synthesis.
 CRITICAL RULES:
@@ -561,8 +574,9 @@ CRITICAL RULES:
 - A post is ONLY "central" (score 75-100) or "supporting" (score 60-74) if its MAIN body genuinely addresses the core subject and helps answer the user's actual objective.
 - Mark as "tangential" (30-59) or "irrelevant" (0-29) if the keyword only appears in a hashtag, username, bio, spam promo, unrelated industry (e.g. gardening/crypto pump when researching SEO), or vague platitude.
 - Set satisfiesObjective=true ONLY for "central" or strong "supporting" posts (score >= 60).
+- Keep every "reason" ultra-brief (max 10 words) for fast structured evaluation.
 - If fewer than 5 posts pass OR the batch misses an important angle of the user's question (and roundNumber === 1), set shouldRefineSearch=true and propose ONE distinct, sharper refinedQuery for x_search.
-Return strict JSON: {"evaluations": [{"externalId": "...", "relevanceLevel": "central|supporting|tangential|irrelevant", "relevanceScore": 0-100, "satisfiesObjective": true|false, "reason": "..."}], "shouldRefineSearch": true|false, "refinementReason": "...", "refinedQuery": "..."}.`,
+Return strict JSON: {"evaluations": [{"externalId": "...", "relevanceLevel": "central|supporting|tangential|irrelevant", "relevanceScore": 0-100, "satisfiesObjective": true|false, "reason": "short <=10 words"}], "shouldRefineSearch": true|false, "refinementReason": "...", "refinedQuery": "..."}.`,
     userPrompt: `User Objective: ${params.userPrompt}
 Core Subject: ${params.plan.coreSubject}
 Strict Inclusion Criteria: ${params.plan.strictInclusionCriteria}
@@ -871,16 +885,17 @@ Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specifi
         : undefined,
     schema: IntentPlanSchema,
     temperature: 0.15,
+    maxTokens: 700,
     systemPrompt: `You are the Autonomous Research Planner for Legiit Intelligence.
 Analyze the user's natural-language question, conversation history, and business context to produce a surgical research strategy for English X content via Grok x_search.
 RULES:
 - Never require the user to specify hashtags, competitors, or creators.
-- Craft 2 distinct, domain-accurate initialQueries ranked sharpest-first that avoid ambiguity (e.g. for "SEO", put the highest-signal query first like "search engine optimization Google rankings organic traffic" and a complementary backup second like "technical SEO AEO traffic case study").
+- Craft 2 distinct, domain-accurate initialQueries as a JSON array ranked sharpest-first that avoid ambiguity (e.g. ["search engine optimization Google rankings organic traffic", "technical SEO AEO traffic case study"]).
 - Set strictInclusionCriteria and explicitExclusionCriteria to prevent off-topic/hashtag-spam/unrelated niches.
 - If this is a follow-up asking purely to adapt/write original posts from prior findings already in the session (e.g. "Give me 10 Facebook posts based on this research"), set needsFreshLiveSearch=false and set requestedOriginalContentCount & requestedTargetPlatform accordingly.
 - If this is a new topic, asks to investigate a specific topic further, or asks for more/smaller creators, set needsFreshLiveSearch=true.
 - Pick only the relevant targetSections from: key_discoveries, emerging_topics, recurring_narratives, winning_hooks, controversial_opinions, audience_frustrations, frequent_questions, successful_formats, notable_creators, performance_evidence, content_opportunities, original_content.
-Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, strictInclusionCriteria, explicitExclusionCriteria, initialQueries, dbSearchKeywords, targetSections, needsFreshLiveSearch, preferUnknownCreators, requestedOriginalContentCount, requestedTargetPlatform, strategySummary}.`,
+Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":"...","subtopics":["..."],"entities":["..."],"strictInclusionCriteria":"...","explicitExclusionCriteria":"...","initialQueries":["...","..."],"dbSearchKeywords":["..."],"targetSections":["..."],"needsFreshLiveSearch":true,"preferUnknownCreators":false,"requestedOriginalContentCount":0,"requestedTargetPlatform":null,"strategySummary":"..."}.`,
     userPrompt: `User Question: ${cleanPrompt}\n\nUser Business Context:\n${bizContextBlock}\n\nConversation History:\n${priorContextBlock}`,
   });
 
@@ -1154,9 +1169,10 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
       // STEP 5: Adaptive Refinement Gate governed by owner's `minVerifiedSources` & `enableAdaptiveRefinement`
       const elapsedSoFar = Date.now() - startedAt;
       const minRequired = policy.minVerifiedSources;
+      const refinementTimeBudgetMs = acceptedSources.length < 3 ? 34_000 : 25_000;
       const needsRefinement =
         policy.enableAdaptiveRefinement &&
-        elapsedSoFar < 30_000 &&
+        elapsedSoFar < refinementTimeBudgetMs &&
         (acceptedSources.length < minRequired ||
           (Boolean(params.initialQueryOverride) && acceptedSources.length < minRequired + 2) ||
           (acceptedSources.length < minRequired + 1 && eval1.rejected.length > acceptedSources.length));
@@ -1304,6 +1320,7 @@ Return strict JSON matching: {objectiveType, coreSubject, subtopics, entities, s
       agentType: effectiveAgentType,
       schema: ReportSchema,
       temperature: 0.25,
+      maxTokens: 3200,
       systemPrompt: `You are Legiit Intelligence, an autonomous AI social media intelligence analyst powered by Grok.
 Produce an executive-grade, immediately actionable intelligence report tailored to the user's EXACT objective and question.
 

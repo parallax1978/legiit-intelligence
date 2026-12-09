@@ -88,6 +88,7 @@ export interface ProviderSearchOptions {
   startTime?: string;
   endTime?: string;
   fullArchive?: boolean;
+  maxTurns?: number;
 }
 
 export interface ProviderSearchResult {

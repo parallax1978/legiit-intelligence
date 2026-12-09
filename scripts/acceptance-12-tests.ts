@@ -20,8 +20,12 @@ async function postResearch(payload: Record<string, unknown>) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  const json = await res.json();
-  return { status: res.status, json };
+  const text = await res.text();
+  try {
+    return { status: res.status, json: JSON.parse(text) };
+  } catch {
+    return { status: res.status, json: { error: text.slice(0, 300) } };
+  }
 }
 
 async function main() {

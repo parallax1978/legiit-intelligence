@@ -388,12 +388,11 @@ export async function ingestNormalizedBatch(params: {
     });
   }
 
-  // 3. Recompute deterministic scores from persisted snapshots & author samples
-  let scoresRecomputed = 0;
-  for (const target of affectedPostIds) {
-    const ok = await recomputeScoreForPost(target);
-    if (ok) scoresRecomputed += 1;
-  }
+  // 3. Recompute deterministic scores concurrently from persisted snapshots & author samples
+  const scoreResults = await Promise.all(
+    affectedPostIds.map((target) => recomputeScoreForPost(target))
+  );
+  const scoresRecomputed = scoreResults.filter(Boolean).length;
 
   // 4. Refresh 7-day topic counts
   if (params.defaultTopicId) {

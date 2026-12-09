@@ -625,6 +625,7 @@ export class XaiGrokProvider implements SocialDataProvider {
 
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_search_posts",
+      maxTurns: options.maxTurns ?? 2,
       jsonSchema: { name: "x_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       xSearchConfig: {
         from_date: fromDate,

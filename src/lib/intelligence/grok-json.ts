@@ -106,18 +106,22 @@ export async function callGrokStructuredJson<S extends z.ZodTypeAny>(params: {
 
   const db = createServiceRoleClient();
   if (db) {
-    void db.from("provider_usage").insert({
-      provider: "xai_grok",
-      endpoint: "/v1/chat/completions",
-      operation: params.operation,
-      request_count: 1,
-      records_returned: 1,
-      tokens_in: tokensIn,
-      tokens_out: tokensOut,
-      http_status: res.status,
-      latency_ms: latencyMs,
-      estimated_cost_usd: costUsd,
-    });
+    try {
+      await db.from("provider_usage").insert({
+        provider: "xai_grok",
+        endpoint: "/v1/chat/completions",
+        operation: params.operation,
+        request_count: 1,
+        records_returned: 1,
+        tokens_in: tokensIn,
+        tokens_out: tokensOut,
+        http_status: res.status,
+        latency_ms: latencyMs,
+        estimated_cost_usd: costUsd,
+      });
+    } catch {
+      // Never block research on telemetry insert
+    }
   }
 
   return {

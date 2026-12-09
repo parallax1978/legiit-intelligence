@@ -201,7 +201,7 @@ describe("autonomous discovery guardrails", () => {
       select: vi.fn().mockReturnThis(),
       eq: vi.fn().mockReturnThis(),
       upsert: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn(async () => ({ data: { key: "briefing_runtime_state" } })),
+      maybeSingle: vi.fn(async () => ({ data: { key: "briefing_runtime_state_performance_v1" } })),
     };
     const from = vi.fn((table: string) => {
       if (table === "intelligence_briefings") return briefings;

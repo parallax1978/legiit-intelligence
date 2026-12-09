@@ -1275,35 +1275,62 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           (acceptedSources.length < minRequired + 1 && eval1.rejected.length > acceptedSources.length));
 
       if (needsRefinement) {
-        const unusedPlanQuery = plan.initialQueries.find(
+        const unusedPlanQueries = plan.initialQueries.filter(
           (q) => !executedRound1Queries.has(q.toLowerCase())
         );
-        const refinedQuery =
+        const primaryRefined =
           eval1.refinedQuery && !executedRound1Queries.has(eval1.refinedQuery.toLowerCase())
             ? eval1.refinedQuery
-            : unusedPlanQuery ??
+            : unusedPlanQueries[0] ??
               (plan.preferUnknownCreators
                 ? `${plan.coreSubject} breakdown case study lessons thread indie`
                 : `${plan.coreSubject} ${plan.subtopics[0] ?? "strategy"} real experience results`);
 
+        const refinementQueries: string[] = [primaryRefined];
+        // When Round 1 returned virtually nothing (<2 sources), pair a second complementary query in parallel (same wall-clock time)
+        if (acceptedSources.length < 2) {
+          const secondaryCandidate =
+            unusedPlanQueries.find(
+              (q) => q.toLowerCase() !== primaryRefined.toLowerCase()
+            ) ??
+            `${plan.coreSubject} ${plan.subtopics[1] ?? plan.subtopics[0] ?? "case study"}`.trim();
+          if (
+            secondaryCandidate &&
+            secondaryCandidate.toLowerCase() !== primaryRefined.toLowerCase() &&
+            !executedRound1Queries.has(secondaryCandidate.toLowerCase())
+          ) {
+            refinementQueries.push(secondaryCandidate);
+          }
+        }
+
         const refinementReason =
           eval1.refinementReason ||
-          `Initial round yielded ${acceptedSources.length}/${minRequired} required high-relevance posts (${eval1.rejected.length} rejected); executing adaptive refinement query.`;
+          `Initial round yielded ${acceptedSources.length}/${minRequired} required high-relevance posts (${eval1.rejected.length} rejected); executing adaptive refinement.`;
 
         try {
-          const r2 = await executeDedupedLiveSearch(refinedQuery, "refinement", 2, true);
+          const r2Outcomes = await Promise.all(
+            refinementQueries.map(async (q) => {
+              try {
+                return await executeDedupedLiveSearch(q, "refinement", 2, true);
+              } catch {
+                return { fetchedCount: 0, newCandidates: [], costUsd: 0, skippedByCooldown: false };
+              }
+            })
+          );
           refinedSearchPerformed = true;
 
-          const round2Log = searchRounds[searchRounds.length - 1];
-          if (round2Log && round2Log.round === 2) {
-            round2Log.refinementReason = refinementReason;
+          for (const log of searchRounds) {
+            if (log.round === 2 && !log.refinementReason) {
+              log.refinementReason = refinementReason;
+            }
           }
 
-          if (r2.newCandidates.length > 0) {
+          const r2NewCandidates = r2Outcomes.flatMap((o) => o.newCandidates);
+          if (r2NewCandidates.length > 0) {
             const eval2 = await evaluateSemanticRelevance({
               userPrompt: cleanPrompt,
               plan,
-              candidates: r2.newCandidates,
+              candidates: r2NewCandidates,
               roundNumber: 2,
               userId: params.userId,
               sessionId: history.session?.id ?? null,
@@ -1313,9 +1340,11 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
             acceptedSources = [...acceptedSources, ...eval2.accepted];
             rejectedIrrelevantCount += eval2.rejected.length;
 
-            if (round2Log && round2Log.round === 2) {
-              round2Log.acceptedCount = eval2.accepted.length;
-              round2Log.rejectedCount += eval2.rejected.length;
+            for (const log of searchRounds) {
+              if (log.round === 2) {
+                log.acceptedCount += eval2.accepted.filter((p) => p.queryOrigin === log.query).length;
+                log.rejectedCount += eval2.rejected.filter((p) => p.queryOrigin === log.query).length;
+              }
             }
           }
         } catch {

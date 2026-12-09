@@ -660,10 +660,10 @@ export class XaiGrokProvider implements SocialDataProvider {
         from_date: fromDate,
         to_date: options.endTime?.slice(0, 10),
       },
-      instructions: `Use x_search (x_keyword_search or x_semantic_search) to retrieve up to ${maxResults} real, recent, public ENGLISH X posts matching the topic.
+      instructions: `Execute ONE focused x_search call (x_semantic_search or x_keyword_search; do NOT call x_thread_fetch) to retrieve up to ${maxResults} real, recent, public ENGLISH X posts matching the topic.
 STRICT DATA INTEGRITY RULES:
 - ONLY return real posts actually returned by x_search right now with verbatim post text, exact numeric status IDs, and exact author handles.
-- Keep each post "text" verbatim up to the first 500 characters (if a post is a very long X article, copy the first 500 characters verbatim rather than streaming thousands of words) and keep "author_bio" under 140 characters.
+- Keep each post "text" verbatim up to the first 380 characters (if a post is a long thread or X article, copy the first 380 characters verbatim rather than streaming thousands of words) and keep "author_bio" under 100 characters (or null).
 - NEVER invent posts, IDs, handles, bios, or numbers.
 - Copy exact observed impressions, likes, replies, reposts, quotes, bookmarks, and author_followers_count ONLY when explicitly shown in x_search results; otherwise return null.`,
       prompt: `Find up to ${maxResults} recent high-signal English X posts about: ${cleanQuery}`,

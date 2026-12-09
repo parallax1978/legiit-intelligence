@@ -967,7 +967,7 @@ Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specifi
       !history.session && !params.initialQueryOverride
         ? {
             contentHash: cacheKey,
-            promptVersion: "intent-plan-v5",
+            promptVersion: "intent-plan-v6",
             taskType: "research_filter",
           }
         : undefined,
@@ -980,6 +980,7 @@ RULES:
 - Never require the user to specify hashtags, competitors, or creators.
 - Craft 2 distinct, domain-accurate initialQueries as a JSON array ranked sharpest-first using 4-9 plain English words each (e.g. ["search engine optimization Google rankings organic traffic", "technical SEO AEO traffic case study"]). NEVER use OR, AND, site:, after:, before:, min_faves:, -filter:, or outdated years like 2024 or 2025.
 - Set concise 1-sentence strictInclusionCriteria, explicitExclusionCriteria, and strategySummary focused STRICTLY on topical relevance and content substance. NEVER put numerical like/view/engagement thresholds (such as "minimum 500 likes" or "exclude low-engagement posts") in inclusion or exclusion criteria, because real X posts often have unobserved or early-stage metrics.
+- Set requestedOriginalContentCount > 0 ONLY when the user explicitly asks to write, draft, or give them a specific number of full posts, threads, or scripts (e.g. "Give me 5 Facebook posts" -> 5). Leave requestedOriginalContentCount=0 when the user only asks for "content opportunities", "ideas", or "topics".
 - If this is a follow-up asking to evaluate, prioritize, compare, filter, or write original posts from findings ALREADY discovered in Conversation History (e.g. "Which of these appeal most to small business owners?" or "Give me 5 Facebook posts based on this research"), set needsFreshLiveSearch=false and set requestedOriginalContentCount & requestedTargetPlatform accordingly.
 - ONLY set needsFreshLiveSearch=true on a new session OR a follow-up explicitly asking to investigate a new topic further, search for additional examples, or find more/smaller creators.
 - Pick 3-5 relevant targetSections from: key_discoveries, emerging_topics, recurring_narratives, winning_hooks, controversial_opinions, audience_frustrations, frequent_questions, successful_formats, notable_creators, performance_evidence, content_opportunities, original_content.
@@ -1115,7 +1116,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
 
         const remainingForRound2 = Math.max(20_000, Math.min(28_000, 44_000 - (Date.now() - startedAt)));
         const res = await provider.searchPosts(cleanSearchQuery, {
-          maxResults: policy.maxResultsPerSearch,
+          maxResults: round === 2 ? Math.min(policy.maxResultsPerSearch, 6) : policy.maxResultsPerSearch,
           maxTurns: policy.maxSearchTurns,
           timeoutMs: round === 1 ? 26_000 : remainingForRound2,
         });
@@ -1407,7 +1408,27 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
     new Set(plan.targetSections.map((s) => SECTION_TO_CAMEL[s] ?? s))
   );
 
-  const [persistOutcome, reportRes] = await Promise.all([
+  const generateContentPromise =
+    plan.requestedOriginalContentCount > 0 && rankedSources.length > 0
+      ? generateOriginalContentFromResearch({
+          targetPlatform: plan.requestedTargetPlatform || "X",
+          contentFormat:
+            plan.requestedTargetPlatform?.toLowerCase().includes("video") ||
+            /video|script/i.test(cleanPrompt)
+              ? "Short-form video script"
+              : "Original social post",
+          count: plan.requestedOriginalContentCount,
+          topicFocus: cleanPrompt,
+          businessContext: effectiveBusinessContext,
+          verifiedSources: rankedSources,
+          researchSummary: `${plan.strategySummary}\n${priorContextBlock.slice(0, 900)}`,
+          userId: params.userId,
+          sessionId: history.session?.id ?? null,
+          agentType: effectiveAgentType,
+        })
+      : Promise.resolve({ pieces: [] as GeneratedContentPiece[], model: modelUsed, costUsd: 0 });
+
+  const [persistOutcome, reportRes, genOutcome] = await Promise.all([
     persistPromise,
     callGrokStructuredJson({
       operation: "intelligence_synthesize_report",
@@ -1463,6 +1484,7 @@ ${priorContextBlock}
 Relevance-Verified Public X Sources (${rankedSources.length}):
 ${verifiedSourceBlocks}`,
     }),
+    generateContentPromise,
   ]);
 
   const { newAuthorIds, uniqueNewPosts, duplicatePostsUpdated } = persistOutcome;
@@ -1491,7 +1513,7 @@ ${verifiedSourceBlocks}`,
   }
   const discoveredCreators = Array.from(creatorMap.values());
 
-  totalCostUsd += reportRes.costUsd;
+  totalCostUsd += reportRes.costUsd + genOutcome.costUsd;
 
   // Sanitize all URLs in report strictly against real verified sources
   const rawRep = reportRes.data;
@@ -1518,28 +1540,7 @@ ${verifiedSourceBlocks}`,
     };
   });
 
-  // Optional Step 7b: If user explicitly requested original posts/scripts (e.g. "Give me 10 original Facebook posts"), generate them now
-  let generatedContent: GeneratedContentPiece[] = [];
-  if (plan.requestedOriginalContentCount > 0 && rankedSources.length > 0) {
-    const gen = await generateOriginalContentFromResearch({
-      targetPlatform: plan.requestedTargetPlatform || "X",
-      contentFormat:
-        plan.requestedTargetPlatform?.toLowerCase().includes("video") ||
-        /video|script/i.test(cleanPrompt)
-          ? "Short-form video script"
-          : "Original social post",
-      count: plan.requestedOriginalContentCount,
-      topicFocus: cleanPrompt,
-      businessContext: effectiveBusinessContext,
-      verifiedSources: rankedSources,
-      researchSummary: rawRep.executiveSummary,
-      userId: params.userId,
-      sessionId: history.session?.id ?? null,
-      agentType: effectiveAgentType,
-    });
-    generatedContent = gen.pieces;
-    totalCostUsd += gen.costUsd;
-  }
+  const generatedContent: GeneratedContentPiece[] = genOutcome.pieces;
 
   const report: AdaptiveIntelligenceReport = {
     headline: rawRep.headline,

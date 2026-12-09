@@ -27,3 +27,5 @@ Exercise live research across several industries. Compare recommendations agains
 ## Homepage content spotlight
 
 When exactly one post qualifies for the content ideas mission, the homepage can show one specific idea inspired by that post. A spotlight has one active X link, a suggested opener and format, and the saved performance proof for that example. The display labels it as a single example. A spotlight does not replace a still-eligible brief supported by multiple authors. Trend and debate briefings continue to require three independent authors in the sample and at least two authors cited for the summary.
+
+If the homepage has no eligible scheduled briefing, it can show active public standout posts with audience-based proof from the previous 24 hours. These entries display the original excerpt, measurement, and source. Scheduled research continues independently.

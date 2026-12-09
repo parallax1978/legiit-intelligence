@@ -88,6 +88,28 @@ describe("recent exceptional archive", () => {
     });
   });
 
+  it("can read the public archive without a topic within the bounded global observation window", async () => {
+    mocks.query.textSearch.mockClear();
+    const valid = postRow(validId, "2026-08-10T00:00:00Z");
+    const stale = postRow("2080282274371448833", "2026-08-09T19:00:00Z");
+    const tooOld = {
+      ...postRow("2080282274371448834"),
+      published_at: "2026-07-20T19:00:00Z",
+    };
+    mocks.query.limit.mockResolvedValueOnce({ data: [valid, stale, tooOld], error: null });
+
+    const result = await loadRecentlyQualifiedArchive({
+      global: true,
+      windowStart: "2026-07-20T20:00:00Z",
+      now,
+    });
+
+    expect(mocks.query.textSearch).not.toHaveBeenCalled();
+    expect(mocks.query.gte).toHaveBeenCalledWith("published_at", "2026-07-20T20:00:00Z");
+    expect(mocks.query.gte).toHaveBeenCalledWith("latest_metrics_observed_at", "2026-08-09T20:00:00.000Z");
+    expect(result.map(({ candidate }) => candidate.externalId)).toEqual([validId]);
+  });
+
   it("excludes IDs already considered live", async () => {
     mocks.query.limit.mockResolvedValueOnce({ data: [postRow()], error: null });
     expect(await loadRecentlyQualifiedArchive({

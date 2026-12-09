@@ -5,6 +5,7 @@ import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 import { runAutonomousIntelligenceResearch } from "@/lib/intelligence/engine";
 import { getIntelligencePolicy } from "@/lib/config/intelligence-policy";
+import { loadRecentlyQualifiedArchive } from "@/lib/intelligence/qualified-archive";
 import {
   isPerformanceProofForPost,
   isPerformanceQualification,
@@ -498,6 +499,62 @@ async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | nu
   });
 }
 
+function wordBoundedExcerpt(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  const boundary = text.slice(0, maxLength + 1).search(/\s+\S*$/u);
+  return boundary > 0 ? text.slice(0, boundary) : "";
+}
+
+async function getIndexedStandouts(): Promise<IntelligenceBriefingRecord[]> {
+  const now = Date.now();
+  const examples = await loadRecentlyQualifiedArchive({
+    global: true,
+    windowStart: new Date(now - 21 * 86_400_000).toISOString(),
+    now,
+  });
+  const standouts: IntelligenceBriefingRecord[] = [];
+  const authors = new Set<string>();
+  for (const { candidate, proof } of examples) {
+    const author = candidate.authorUsername.toLowerCase();
+    if (authors.has(author)) continue;
+
+    const text = candidate.text.trim();
+    const excerpt = wordBoundedExcerpt(text, 220);
+    if (!excerpt) continue;
+    const firstLine = text.split(/\r?\n/u, 1)[0] ?? "";
+    const firstSentence = firstLine.match(/^.*?[.!?](?=\s|$)/u)?.[0] ?? firstLine;
+    const title = wordBoundedExcerpt(firstSentence.trimEnd(), 95);
+    authors.add(author);
+    standouts.push({
+      id: `indexed-standout-${candidate.externalId}`,
+      briefing_type: "recurring_hooks",
+      topic_slug: null,
+      title: title || `Standout post by @${candidate.authorUsername}`,
+      executive_summary: excerpt,
+      structured_findings: {
+        evidenceMode: "indexed_standout",
+        performanceVersion: PERFORMANCE_QUALIFICATION_VERSION,
+      },
+      supporting_sources: [{
+        authorUsername: candidate.authorUsername,
+        canonicalUrl: candidate.canonicalUrl,
+        excerpt,
+        impressions: candidate.impressions,
+        likes: candidate.likes,
+        reposts: candidate.reposts,
+        publishedAt: candidate.publishedAt,
+        metricsObservedAt: proof.observedAt,
+        citationUrl: candidate.citationUrl,
+        performanceQualification: proof,
+      }],
+      confidence_note: "One example of strong performance.",
+      generated_at: proof.observedAt,
+    });
+    if (standouts.length === 3) break;
+  }
+  return standouts;
+}
+
 export async function getActiveHomepageBriefings(
   userId?: string | null
 ): Promise<IntelligenceBriefingRecord[]> {
@@ -508,6 +565,13 @@ export async function getActiveHomepageBriefings(
     console.error(error.message);
     return [];
   });
+  if (!rows.length) {
+    return getIndexedStandouts().catch(() => {
+      console.error("Could not read recent indexed homepage examples.");
+      return [];
+    });
+  }
+
   const latestByType = new Map<string, (typeof rows)[number]>();
   for (const row of rows) {
     const key = `${row.user_id ?? "public"}:${row.briefing_type}`;

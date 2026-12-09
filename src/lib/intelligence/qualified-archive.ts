@@ -3,7 +3,7 @@ import type { CandidateSourcePost, PerformanceQualification } from "@/lib/intell
 import { indexedPerformanceQualification } from "@/lib/search/performance";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 
-const MAX_SNAPSHOT_AGE_MS = 2 * 60 * 60 * 1_000;
+const HOUR_MS = 3_600_000;
 const MAX_CANDIDATES = 8;
 
 interface ArchivedQualifiedCandidate {
@@ -17,14 +17,20 @@ const observedCount = (value: unknown): number | null => {
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 };
 
-/** Load recent Grok observations only after the caller has attempted live discovery. */
+/** Load verified snapshots for topical research reuse or the public homepage. */
 export async function loadRecentlyQualifiedArchive({
+  global = false,
   keywords,
   windowStart,
   excludeIds,
   now = Date.now(),
-}: {
+}: ({
   keywords: string[];
+  global?: false;
+} | {
+  keywords?: never;
+  global: true;
+}) & {
   windowStart: string;
   excludeIds?: ReadonlySet<string>;
   now?: number;
@@ -33,31 +39,34 @@ export async function loadRecentlyQualifiedArchive({
   const oldestPublication = Date.parse(windowStart);
   if (!db || !Number.isFinite(now) || !Number.isFinite(oldestPublication) || oldestPublication > now) return [];
 
-  const terms = [...new Set(keywords.map((keyword) => keyword.trim()).filter((keyword) => keyword.length >= 2))].slice(0, 3);
-  const cutoff = now - MAX_SNAPSHOT_AGE_MS;
+  const terms = global ? [null] : [...new Set(
+    (keywords ?? []).map((keyword) => keyword.trim()).filter((keyword) => keyword.length >= 2)
+  )].slice(0, 3);
+  const cutoff = now - (global ? 24 : 2) * HOUR_MS;
   const latest = new Date(now).toISOString();
-  const searches = await Promise.all(terms.map((term) => db
-    .from("posts")
-    .select(`
-      external_id, canonical_url, text, published_at, content_format, post_type, language, deletion_state,
-      latest_impressions, latest_likes, latest_replies, latest_reposts, latest_quotes,
-      latest_bookmarks, latest_engagement, latest_metrics_observed_at, provenance,
-      profiles!inner(username, display_name, bio, deletion_state, is_protected), platforms!inner(slug)
-    `)
-    .eq("platforms.slug", "x")
-    .eq("deletion_state", "active")
-    .eq("profiles.deletion_state", "active")
-    .eq("profiles.is_protected", false)
-    .eq("language", "en")
-    .eq("provenance->>provider", "xai_grok")
-    .eq("provenance->performanceQualification->>method", "absolute_threshold")
-    .gte("published_at", windowStart)
-    .lte("published_at", latest)
-    .gte("latest_metrics_observed_at", new Date(cutoff).toISOString())
-    .lte("latest_metrics_observed_at", latest)
-    .textSearch("search_vector", term, { type: "websearch", config: "english" })
-    .order("latest_metrics_observed_at", { ascending: false })
-    .limit(MAX_CANDIDATES)));
+  const searches = await Promise.all(terms.map((term) => {
+    const query = db.from("posts")
+      .select(`
+        external_id, canonical_url, text, published_at, content_format, post_type, language, deletion_state,
+        latest_impressions, latest_likes, latest_replies, latest_reposts, latest_quotes,
+        latest_bookmarks, latest_engagement, latest_metrics_observed_at, provenance,
+        profiles!inner(username, display_name, bio, deletion_state, is_protected), platforms!inner(slug)
+      `)
+      .eq("platforms.slug", "x")
+      .eq("deletion_state", "active")
+      .eq("profiles.deletion_state", "active")
+      .eq("profiles.is_protected", false)
+      .eq("language", "en")
+      .eq("provenance->>provider", "xai_grok")
+      .eq("provenance->performanceQualification->>method", "absolute_threshold")
+      .gte("published_at", windowStart)
+      .lte("published_at", latest)
+      .gte("latest_metrics_observed_at", new Date(cutoff).toISOString())
+      .lte("latest_metrics_observed_at", latest)
+      .order("latest_metrics_observed_at", { ascending: false });
+    if (term !== null) query.textSearch("search_vector", term, { type: "websearch", config: "english" });
+    return query.limit(MAX_CANDIDATES);
+  }));
 
   const candidates = new Map<string, ArchivedQualifiedCandidate>();
   for (const [index, result] of searches.entries()) {

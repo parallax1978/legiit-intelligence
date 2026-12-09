@@ -66,7 +66,10 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
       typeof opportunities[0]?.recommendedFormat === "string" &&
       opportunities[0]?.supportingSourceUrls?.length === 1
       ? opportunities[0] : null;
-    const summaryLinks = spotlight?.supportingSourceUrls ?? summary?.sourceUrls;
+    const indexedStandout = briefing.briefing_type === "recurring_hooks" &&
+      briefing.structured_findings.evidenceMode === "indexed_standout" && briefing.supporting_sources.length === 1;
+    const summaryLinks = indexedStandout ? [briefing.supporting_sources[0]!.canonicalUrl]
+      : spotlight?.supportingSourceUrls ?? summary?.sourceUrls;
     if (!Array.isArray(summaryLinks)) return [];
 
     const summaryUrls = new Set(summaryLinks.map(xPostLink));
@@ -77,7 +80,7 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
       }
       return [{ href, author: source.authorUsername, performance: source.performanceQualification }];
     });
-    return sources.length ? [{ briefing, sources, spotlight }] : [];
+    return sources.length ? [{ briefing, sources, spotlight, indexedStandout }] : [];
   }).slice(0, 3);
 
   return (
@@ -91,10 +94,10 @@ function ResearchBriefings({ briefings }: { briefings: IntelligenceBriefingRecor
       </div>
       {featured.length ? (
         <div className="research-briefing-list">
-          {featured.map(({ briefing, sources, spotlight }) => (
+          {featured.map(({ briefing, sources, spotlight, indexedStandout }) => (
               <details key={briefing.id} className="research-briefing">
                 <summary>
-                  <span className="research-briefing-type">{spotlight ? "Content spotlight" : briefingLabels[briefing.briefing_type]}</span>
+                  <span className="research-briefing-type">{spotlight ? "Content spotlight" : indexedStandout ? "Standout post" : briefingLabels[briefing.briefing_type]}</span>
                   <span className="research-briefing-title">{briefing.title}</span>
                   <span className="research-briefing-more"><ArrowDown size={16} aria-hidden="true" /></span>
                 </summary>

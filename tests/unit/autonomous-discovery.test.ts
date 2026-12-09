@@ -6,6 +6,7 @@ import { runBoundedWorkerBatch } from "@/lib/jobs/worker";
 
 const mocks = vi.hoisted(() => ({
   database: vi.fn(),
+  archive: vi.fn(),
   research: vi.fn(),
   searchPosts: vi.fn(),
   assessRelevance: vi.fn(),
@@ -31,6 +32,9 @@ vi.mock("@/lib/intelligence/engine", () => ({
   runAutonomousIntelligenceResearch: mocks.research,
   sanitizeXSearchQuery: (value: string) => value,
   filterRelevantDiscoveryPosts: mocks.assessRelevance,
+}));
+vi.mock("@/lib/intelligence/qualified-archive", () => ({
+  loadRecentlyQualifiedArchive: mocks.archive,
 }));
 vi.mock("@/lib/intelligence/performance", () => ({ qualifyExceptionalPerformance: mocks.qualifyPerformance }));
 vi.mock("@/lib/providers/registry", () => ({
@@ -130,6 +134,7 @@ function activePostsQuery(
 describe("autonomous discovery guardrails", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.archive.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -415,6 +420,7 @@ describe("autonomous discovery guardrails", () => {
     });
 
     await expect(getActiveHomepageBriefings()).resolves.toMatchObject([{ id: "grounded" }]);
+    expect(mocks.archive).not.toHaveBeenCalled();
     indexRows = [...sources, {
       canonicalUrl: "https://x.com/one/status/70001",
       externalId: "70001",
@@ -429,6 +435,51 @@ describe("autonomous discovery guardrails", () => {
       performanceQualification: { ...performanceQualification, value: 0 },
     }));
     await expect(getActiveHomepageBriefings()).resolves.toEqual([]);
+  });
+
+  it("shows up to three distinct source excerpts only when scheduled briefings are unavailable", async () => {
+    vi.setSystemTime(new Date("2026-12-09T15:00:00.000Z"));
+    const [lead, second, third] = briefingSources();
+    const text = "A concrete example of what the author tested. ".repeat(10).trim();
+    const examples = [
+      { ...lead!, text },
+      { ...lead!, externalId: "12345" },
+      second!,
+      third!,
+      { ...third!, externalId: "12346", authorUsername: "anothercreator" },
+    ];
+    mocks.archive.mockResolvedValue(examples.map((candidate) => ({
+      candidate, proof: candidate.performanceQualification,
+    })));
+    const emptyBriefings = {
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      gte: vi.fn().mockReturnThis(),
+      or: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      limit: vi.fn(async () => ({ data: [] })),
+    };
+    mocks.database.mockReturnValue({ from: () => emptyBriefings });
+
+    const rows = await getActiveHomepageBriefings();
+    expect(mocks.archive).toHaveBeenCalledWith({
+      global: true,
+      windowStart: "2026-11-18T15:00:00.000Z",
+      now: Date.now(),
+    });
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatchObject({
+      briefing_type: "recurring_hooks",
+      title: "A concrete example of what the author tested.",
+      generated_at: lead!.performanceQualification.observedAt,
+      structured_findings: { evidenceMode: "indexed_standout", performanceVersion: 1 },
+      supporting_sources: [{ canonicalUrl: lead!.canonicalUrl, performanceQualification: lead!.performanceQualification }],
+    });
+    const excerpt = rows[0]!.executive_summary;
+    expect(text.startsWith(excerpt)).toBe(true);
+    expect(text[excerpt.length]).toBe(" ");
+    expect(excerpt.length).toBeLessThanOrEqual(220);
+    expect(rows.map((row) => row.supporting_sources[0]!.authorUsername)).toEqual(["one", "two", "three"]);
   });
 
   it("keeps the prior briefing when cited posts are no longer active", async () => {

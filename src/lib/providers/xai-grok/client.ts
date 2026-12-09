@@ -947,7 +947,10 @@ STRICT DATA INTEGRITY RULES:
     };
   }
 
-  async batchLookupPosts(externalPostIds: string[]): Promise<ProviderBatchPostsResult> {
+  async batchLookupPosts(
+    externalPostIds: string[],
+    options?: { timeoutMs?: number }
+  ): Promise<ProviderBatchPostsResult> {
     const bounded = Array.from(new Set(
       externalPostIds.map(parseStatusId).filter((id): id is string => id !== null)
     )).slice(0, 6);
@@ -984,6 +987,7 @@ STRICT DATA INTEGRITY RULES:
     const { body, httpStatus, latencyMs } = await this.callResponsesWithXSearch({
       operation: "xai_batch_lookup_posts",
       maxTurns: 1,
+      timeoutMs: options?.timeoutMs,
       jsonSchema: { name: "x_refresh_posts_payload", schema: XAI_POSTS_JSON_SCHEMA },
       instructions: `You MUST call x_thread_fetch via x_search for each requested post ID to fetch its current live text and observed public metrics.
 STRICT DATA INTEGRITY RULES:

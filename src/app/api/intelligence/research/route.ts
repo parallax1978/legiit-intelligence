@@ -15,7 +15,7 @@ import {
 import type { UserBusinessContext } from "@/lib/intelligence/types";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 90;
 
 const ResearchRequestSchema = z.object({
   prompt: z.string().min(3).max(1200),

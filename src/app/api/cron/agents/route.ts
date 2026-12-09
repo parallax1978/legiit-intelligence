@@ -4,7 +4,7 @@ import { runAutonomousAgentCycle } from "@/lib/intelligence/agents";
 import type { IntelligenceBriefingRecord } from "@/lib/intelligence/types";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 90;
 
 export async function GET(request: Request) {
   if (!verifyCronAuthorization(request)) {

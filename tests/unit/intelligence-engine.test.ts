@@ -1,9 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { callGrokStructuredJson, sanitizeUntrustedBlock } from "@/lib/intelligence/grok-json";
-import { sanitizeXSearchQuery } from "@/lib/intelligence/engine";
+import { buildFallbackResearchPlan, sanitizeXSearchQuery } from "@/lib/intelligence/engine";
 import { z } from "zod";
 
 describe("Autonomous Intelligence Engine Helpers & Safeguards", () => {
+  it("keeps preset topics and task intent when the planner is unavailable", () => {
+    const plan = buildFallbackResearchPlan(
+      "What should I create about Local SEO for dental clinics today? Give me specific angles."
+    );
+    expect(plan.coreSubject).toBe("Local SEO for dental clinics");
+    expect(plan.objectiveType).toBe("content_opportunities");
+    expect(plan.dbSearchKeywords).toEqual(["Local SEO for dental clinics"]);
+    const continuation = buildFallbackResearchPlan("Which of those matters most?", "Find standout posts about Local SEO on X.");
+    expect(continuation.needsFreshLiveSearch).toBe(false);
+    expect(continuation.coreSubject).toBe("Local SEO");
+  });
   it("strips web-search operators and boolean chains from x_search queries", () => {
     expect(
       sanitizeXSearchQuery(

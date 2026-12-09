@@ -1,5 +1,6 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createServiceRoleClient } from "@/lib/supabase/server";
 import { assertCollectionAllowed } from "@/lib/ingestion/pipeline";
 import { runAutonomousIntelligenceResearch } from "@/lib/intelligence/engine";
@@ -19,27 +20,43 @@ interface BriefingRuntimeState {
 }
 
 const BRIEFING_RUNTIME_KEY = "briefing_runtime_state";
+const BRIEFING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MINIMUM_BRIEFING_AUTHORS = 3;
+const FIRST_ATTEMPT_INTERVAL_MS = 4 * 60_000;
 
 const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
   {
     briefingType: "trending_now",
     topicSlug: "ai-tools",
     prompt:
-      "What are the most important emerging trends, debates, and breakthroughs in AI tools, AI agents, and business automation on X right now? Identify recurring themes across multiple independent creators and actionable content opportunities.",
+      "What new use cases or sticking points are practitioners reporting about AI tools and business automation on X this week? Cite at least two independent authors per recurring finding and explain a practical next step.",
   },
   {
     briefingType: "content_opportunities",
     topicSlug: "seo",
     prompt:
-      "Find high-engagement discussions and emerging content opportunities in SEO, organic search, and AI search optimization (AEO/GEO) this week. Reject unrelated spam and identify specific topics, hooks, and content ideas for marketers and business owners.",
+      "What recurring SEO and AI search problems are practitioners discussing on X this week? Cite at least two independent authors per finding and suggest a specific topic a marketer could publish about.",
   },
   {
     briefingType: "controversial_discussions",
     topicSlug: "founders",
     prompt:
-      "What controversial opinions, heated debates, and recurring audience frustrations are entrepreneurs, agency owners, and creators discussing on X right now? Surface notable lesser-known voices and winning hook patterns.",
+      "What practical decisions are entrepreneurs, agency owners, and creators disagreeing about on X this week? Cite independent authors on different sides of the debate and show what a business owner can learn from their disagreement.",
   },
 ];
+
+function isConvergentFinding(finding: unknown, authorByUrl: ReadonlyMap<string, string>): boolean {
+  if (!finding || typeof finding !== "object" || !("sourceUrls" in finding) || !Array.isArray(finding.sourceUrls)) {
+    return false;
+  }
+
+  const authors = new Set<string>();
+  for (const url of finding.sourceUrls) {
+    const author = typeof url === "string" ? authorByUrl.get(url) : undefined;
+    if (author) authors.add(author);
+  }
+  return authors.size >= 2;
+}
 
 export async function runSingleIntelligenceAgentMission(
   mission: AgentMission,
@@ -50,7 +67,7 @@ export async function runSingleIntelligenceAgentMission(
   verifiedSources: number;
   discoveredCreators: number;
   costUsd: number;
-  skipReason?: "insufficient_evidence";
+  skipReason?: "insufficient_evidence" | "sources_not_indexed";
 }> {
   await assertCollectionAllowed();
   const db = createServiceRoleClient();
@@ -63,10 +80,13 @@ export async function runSingleIntelligenceAgentMission(
     agentType: `agent_${mission.briefingType}`,
   });
 
-  const verifiedUrls = new Set(result.verifiedSources.map((source) => source.canonicalUrl));
-  const authors = new Set(result.verifiedSources.map((source) => source.authorUsername.toLowerCase()));
-  const hasCitedFinding = result.report.keyDiscoveries.some((finding) =>
-    (finding.sourceUrls ?? []).some((url) => verifiedUrls.has(url))
+  const sourcesByUrl = new Map(result.verifiedSources.map((source) => [source.canonicalUrl, source]));
+  const authorByUrl = new Map([...sourcesByUrl.values()].map((source) =>
+    [source.canonicalUrl, source.authorUsername.toLowerCase()]
+  ));
+  const authors = new Set(authorByUrl.values());
+  const convergentFinding = result.report.keyDiscoveries.find((finding) =>
+    isConvergentFinding(finding, authorByUrl)
   );
   const summary = {
     briefingType: mission.briefingType,
@@ -74,11 +94,16 @@ export async function runSingleIntelligenceAgentMission(
     discoveredCreators: result.discoveredCreators.length,
     costUsd: result.xaiCostUsd,
   };
-  if (result.report.evidenceStatus !== "grounded" || authors.size < 3 || !hasCitedFinding) {
+  if (result.report.evidenceStatus !== "grounded" || authors.size < MINIMUM_BRIEFING_AUTHORS || !convergentFinding) {
     return { ...summary, briefingId: null, skipReason: "insufficient_evidence" };
   }
 
-  const supportingSources = result.verifiedSources.map((s) => ({
+  const activeUrls = await getActiveSourceUrls(db, [...sourcesByUrl.keys()]);
+  if (activeUrls.size !== sourcesByUrl.size) {
+    return { ...summary, briefingId: null, skipReason: "sources_not_indexed" };
+  }
+
+  const supportingSources = [...sourcesByUrl.values()].map((s) => ({
     authorUsername: s.authorUsername,
     canonicalUrl: s.canonicalUrl,
     excerpt: s.text.slice(0, 220),
@@ -95,7 +120,7 @@ export async function runSingleIntelligenceAgentMission(
       user_id: null,
       topic_slug: mission.topicSlug,
       title: result.report.headline,
-      executive_summary: result.report.executiveSummary,
+      executive_summary: convergentFinding.finding,
       structured_findings: {
         evidenceStatus: result.report.evidenceStatus,
         evidenceNote: result.report.evidenceNote,
@@ -155,42 +180,36 @@ export async function runAutonomousAgentCycle(
   discoveredCreators: number;
   costUsd: number;
   skippedFresh?: boolean;
-  skipReason?: "insufficient_evidence" | "already_claimed";
+  skipReason?: "insufficient_evidence" | "sources_not_indexed" | "already_claimed";
 }> {
   await assertCollectionAllowed();
   const db = createServiceRoleClient();
   if (!db) throw new Error("Supabase service client required.");
 
   const policy = await getIntelligencePolicy();
-  // Allow 5-minute clock skew tolerance on hourly cron ticks
-  const refreshWindowMs = Math.max(1, policy.agentRefreshHours) * 3_600_000 - 5 * 60_000;
+  const refreshWindowMs = Math.max(1, policy.agentRefreshHours) * 3_600_000;
 
-  const [{ data: existing, error: briefingsError }, { data: runtimeRow, error: runtimeError }] =
+  const [existing, { data: runtimeRow, error: runtimeError }] =
     await Promise.all([
-      db
-        .from("intelligence_briefings")
-        .select("id, briefing_type, generated_at")
-        .is("user_id", null)
-        .eq("is_active", true)
-        .order("generated_at", { ascending: true }),
+      loadEligibleBriefingRows(db),
       db
         .from("system_settings")
         .select("value")
         .eq("key", BRIEFING_RUNTIME_KEY)
         .maybeSingle(),
     ]);
-  if (briefingsError || runtimeError) {
+  if (runtimeError) {
     throw new Error("Could not read the briefing schedule.");
   }
   const runtime = runtimeRow?.value as BriefingRuntimeState | undefined;
   const attemptedByType = runtime?.attemptedByType ?? {};
 
-  const lastRunByType = new Map(
-    (existing ?? []).map((r) => [
-      String(r.briefing_type),
-      { id: String(r.id), generatedAtMs: new Date(String(r.generated_at)).getTime() },
-    ])
-  );
+  const lastRunByType = new Map<string, { id: string; generatedAtMs: number }>();
+  for (const row of existing) {
+    if (!lastRunByType.has(row.briefing_type)) {
+      lastRunByType.set(row.briefing_type, { id: row.id, generatedAtMs: Date.parse(row.generated_at) });
+    }
+  }
 
   // A thin or failed briefing also uses the schedule slot.
   const mostRecentGlobalMs = Math.max(
@@ -213,8 +232,11 @@ export async function runAutonomousAgentCycle(
 
   const lastEntry = lastRunByType.get(mission.briefingType);
   const now = Date.now();
-  const withinCadence =
-    now - (specificType ? lastMissionRun(mission.briefingType) : mostRecentGlobalMs) < refreshWindowMs;
+  const firstAttempt = !specificType && !lastEntry && !attemptedByType[mission.briefingType];
+  // Give each missing slot one prompt attempt after rollout. All retries use the owner's cadence.
+  const cadenceMs = firstAttempt ? FIRST_ATTEMPT_INTERVAL_MS : refreshWindowMs;
+  const lastRunMs = specificType ? lastMissionRun(mission.briefingType) : mostRecentGlobalMs;
+  const withinCadence = now - lastRunMs < cadenceMs;
 
   const skipped = {
     executedMission: mission.briefingType,
@@ -274,47 +296,76 @@ export async function runAutonomousAgentCycle(
   };
 }
 
-export async function getActiveHomepageBriefings(
-  userId?: string | null
-): Promise<IntelligenceBriefingRecord[]> {
-  const db = createServiceRoleClient();
-  if (!db) return [];
+async function getActiveSourceUrls(db: SupabaseClient, links: string[]): Promise<Set<string>> {
+  if (!links.length) return new Set();
 
-  const { data } = await db
+  const active = new Set<string>();
+  // Bound the size of each PostgREST query URL.
+  for (let start = 0; start < links.length; start += 40) {
+    const { data, error } = await db
+      .from("posts")
+      .select("canonical_url")
+      .eq("deletion_state", "active")
+      .in("canonical_url", links.slice(start, start + 40));
+    if (error) throw new Error("Could not verify briefing sources against indexed posts.");
+    for (const row of data ?? []) active.add(row.canonical_url);
+  }
+  return active;
+}
+
+async function loadEligibleBriefingRows(db: SupabaseClient, userId?: string | null) {
+  const { data, error } = await db
     .from("intelligence_briefings")
     .select(
       "id, user_id, briefing_type, topic_slug, title, executive_summary, structured_findings, supporting_sources, confidence_note, generated_at"
     )
     .eq("is_active", true)
     .eq("structured_findings->>evidenceStatus", "grounded")
-    .gte("generated_at", new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString())
+    .gte("generated_at", new Date(Date.now() - BRIEFING_MAX_AGE_MS).toISOString())
     .or(userId ? `user_id.is.null,user_id.eq.${userId}` : "user_id.is.null")
     .order("generated_at", { ascending: false })
     .limit(24);
+  if (error) throw new Error("Could not read current intelligence briefings.");
 
   const linksById = new Map<string, string[]>();
   for (const row of data ?? []) {
     const sources = Array.isArray(row.supporting_sources) ? row.supporting_sources : [];
-    const links = sources.flatMap((source) =>
-      typeof source?.canonicalUrl === "string" ? [source.canonicalUrl] : []
+    const authorByUrl = new Map<string, string>();
+    for (const source of sources) {
+      if (typeof source?.canonicalUrl === "string" && typeof source?.authorUsername === "string") {
+        authorByUrl.set(source.canonicalUrl, source.authorUsername.toLowerCase());
+      }
+    }
+    const authors = new Set(authorByUrl.values());
+    const findings: unknown[] = Array.isArray(row.structured_findings?.keyDiscoveries)
+      ? row.structured_findings.keyDiscoveries
+      : [];
+    const citedSummary = findings.some((finding) =>
+      finding && typeof finding === "object" && "finding" in finding &&
+      finding.finding === row.executive_summary && isConvergentFinding(finding, authorByUrl)
     );
-    if (links.length === sources.length && links.length >= 3) linksById.set(row.id, links);
+    if (authorByUrl.size === sources.length && authors.size >= MINIMUM_BRIEFING_AUTHORS && citedSummary) {
+      linksById.set(row.id, [...authorByUrl.keys()]);
+    }
   }
 
   const links = [...new Set([...linksById.values()].flat())];
-  if (!links.length) return [];
-  const { data: activeSources, error: activeSourceError } = await db
-    .from("posts")
-    .select("canonical_url")
-    .eq("deletion_state", "active")
-    .in("canonical_url", links);
-  if (activeSourceError) return [];
-  const activeUrls = new Set((activeSources ?? []).map((source) => source.canonical_url));
+  const activeUrls = await getActiveSourceUrls(db, links);
+  return (data ?? []).filter((row) => linksById.get(row.id)?.every((link) => activeUrls.has(link)));
+}
 
-  const latestByType = new Map<string, NonNullable<typeof data>[number]>();
-  for (const row of data ?? []) {
-    const rowLinks = linksById.get(row.id);
-    if (!rowLinks || !rowLinks.every((link) => activeUrls.has(link))) continue;
+export async function getActiveHomepageBriefings(
+  userId?: string | null
+): Promise<IntelligenceBriefingRecord[]> {
+  const db = createServiceRoleClient();
+  if (!db) return [];
+
+  const rows = await loadEligibleBriefingRows(db, userId).catch((error: Error) => {
+    console.error(error.message);
+    return [];
+  });
+  const latestByType = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) {
     const key = `${row.user_id ?? "public"}:${row.briefing_type}`;
     if (!latestByType.has(key)) latestByType.set(key, row);
   }

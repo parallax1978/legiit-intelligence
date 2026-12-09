@@ -25,6 +25,7 @@ import {
   hasEnoughEvidence,
   isCitedResearchSource,
   isWithinResearchWindow,
+  researchRetrievalTimeoutMs,
   researchWindowHours,
   summarizeObservedMetrics,
 } from "@/lib/intelligence/evidence";
@@ -495,7 +496,8 @@ function assertResearchSaved(error: { code?: string } | null) {
 
 async function fetchExistingDatabaseCandidates(
   keywords: string[],
-  windowStart: string
+  windowStart: string,
+  legacyOnly = false
 ): Promise<CandidateSourcePost[]> {
   const db = createServiceRoleClient();
   if (!db || keywords.length === 0) return [];
@@ -507,7 +509,7 @@ async function fetchExistingDatabaseCandidates(
     .slice(0, 3);
 
   for (const term of queryTerms) {
-    const { data } = await db
+    const query = db
       .from("posts")
       .select(
         `
@@ -523,10 +525,12 @@ async function fetchExistingDatabaseCandidates(
       .eq("profiles.deletion_state", "active")
       .eq("profiles.is_protected", false)
       .gte("published_at", windowStart)
-      .not("provenance->>citationUrl", "is", null)
       .textSearch("search_vector", term, { type: "websearch", config: "english" })
       .order("published_at", { ascending: false })
       .limit(12);
+    const { data } = await (legacyOnly
+      ? query.is("provenance->>citationUrl", null).eq("provenance->>provider", "xai_grok")
+      : query.not("provenance->>citationUrl", "is", null));
 
     for (const row of data ?? []) {
       const extId = String(row.external_id);
@@ -561,7 +565,29 @@ async function fetchExistingDatabaseCandidates(
     }
   }
 
-  return Array.from(seen.values()).filter(isCitedResearchSource).slice(0, 15);
+  return [...seen.values()].filter((candidate) =>
+    legacyOnly ? isLegacyResearchLead(candidate) : isCitedResearchSource(candidate)
+  ).slice(0, 15);
+}
+
+function isLegacyResearchLead(candidate: CandidateSourcePost): boolean {
+  const candidateUrl = candidate.canonicalUrl.toLowerCase();
+  return /^[1-9]\d{15,18}$/.test(candidate.externalId) &&
+    /^[a-z0-9_]{1,15}$/i.test(candidate.authorUsername) &&
+    [candidate.authorUsername.toLowerCase(), "i", "i/web"].some(
+      (path) => candidateUrl === `https://x.com/${path}/status/${candidate.externalId}`
+    );
+}
+
+async function findLegacyResearchIds(keywords: string[], windowStart: string): Promise<string[]> {
+  const leads = await fetchExistingDatabaseCandidates(keywords, windowStart, true);
+  const authors = new Set<string>();
+  return leads.flatMap((lead) => {
+    const author = lead.authorUsername.toLowerCase();
+    if (authors.has(author)) return [];
+    authors.add(author);
+    return [lead.externalId];
+  }).slice(0, 6);
 }
 
 function normalizedPostToCandidate(
@@ -653,7 +679,7 @@ async function evaluateSemanticRelevance(params: {
     sessionId: params.sessionId,
     agentType: params.agentType,
     jobId: params.jobId,
-    timeoutMs: 10_000,
+    timeoutMs: 14_000,
     schema: RelevanceBatchSchema,
     temperature: 0.05,
     maxTokens: 2200,
@@ -820,6 +846,43 @@ export function sanitizeXSearchQuery(raw: string): string {
  * 7. Synthesize adaptive structured intelligence report (+ original content if requested)
  * 8. Persist conversational turn, shareable session, semantic cache entry, and demand-driven discovery lead
  */
+export function buildFallbackResearchPlan(prompt: string, previousQuestion?: string): ResearchIntentPlan {
+  const taskPatterns = [
+    [/^What's emerging in (.+?) on X in the past 7 days\?/i, "emerging_trends"],
+    [/^What should I create about (.+?) today\?/i, "content_opportunities"],
+    [/^Find standout posts about (.+?) on X\./i, "content_hooks"],
+  ] as const;
+  const needsFreshLiveSearch = !previousQuestion ||
+    /\b(?:find|search|look for|more examples|new topic|from this week|right now)\b/i.test(prompt);
+  const subjectPrompt = needsFreshLiveSearch ? prompt : previousQuestion ?? prompt;
+  const task = taskPatterns.find(([pattern]) => pattern.test(subjectPrompt));
+  const subjectText = task?.[0].exec(subjectPrompt)?.[1] ?? subjectPrompt.split(/[?\n]/, 1)[0]!;
+  const coreSubject = sanitizeXSearchQuery(subjectText).slice(0, 120) || subjectText.slice(0, 120);
+  const query = coreSubject.split(/\s+/).slice(0, 12).join(" ");
+  return {
+    objectiveType: task?.[1] ?? "general_intelligence",
+    coreSubject,
+    subtopics: [],
+    entities: [],
+    strictInclusionCriteria: "Include posts that substantively address the question or offer a directly relevant example.",
+    explicitExclusionCriteria: "Exclude keyword mentions, ads, and reposts without analysis.",
+    initialQueries: [query, `${query} examples lessons`],
+    dbSearchKeywords: [query],
+    targetSections: task?.[1] === "content_opportunities"
+      ? ["key_discoveries", "content_opportunities"]
+      : task?.[1] === "content_hooks"
+        ? ["key_discoveries", "winning_hooks", "successful_formats"]
+        : task?.[1] === "emerging_trends"
+          ? ["key_discoveries", "emerging_topics", "recurring_narratives"]
+          : ["key_discoveries", "recurring_narratives"],
+    needsFreshLiveSearch,
+    preferUnknownCreators: false,
+    requestedOriginalContentCount: 0,
+    requestedTargetPlatform: null,
+    strategySummary: "Search the requested topic directly and evaluate the cited posts against the question.",
+  };
+}
+
 export async function runAutonomousIntelligenceResearch(params: {
   prompt: string;
   sessionId?: string | null;
@@ -1056,7 +1119,7 @@ Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specifi
     schema: IntentPlanSchema,
     temperature: 0.15,
     maxTokens: 1100,
-    timeoutMs: 8_000,
+    timeoutMs: 12_000,
     systemPrompt: `You are the Autonomous Research Planner for Legiit Intelligence. Today's date is ${todayIsoDate}.
 Analyze the user's natural-language question, conversation history, and business context to produce a surgical research strategy for current English X content via Grok x_search.
 RULES:
@@ -1069,19 +1132,32 @@ RULES:
 - Pick 3-5 relevant targetSections from: key_discoveries, emerging_topics, recurring_narratives, winning_hooks, controversial_opinions, audience_frustrations, frequent_questions, successful_formats, notable_creators, performance_evidence, content_opportunities, original_content.
 Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":"...","subtopics":["..."],"entities":["..."],"strictInclusionCriteria":"...","explicitExclusionCriteria":"...","initialQueries":["...","..."],"dbSearchKeywords":["..."],"targetSections":["..."],"needsFreshLiveSearch":true,"preferUnknownCreators":false,"requestedOriginalContentCount":0,"requestedTargetPlatform":null,"strategySummary":"..."}.`,
     userPrompt: `User Question: ${cleanPrompt}\n\nUser Business Context:\n${bizContextBlock}\n\nConversation History:\n${priorContextBlock}`,
+  }).catch((error: unknown) => {
+    if (!(error instanceof Error) ||
+      !["TimeoutError", "AbortError", "SyntaxError", "ZodError"].includes(error.name)) {
+      throw error;
+    }
+    console.warn("[research] Intent planning fell back", error.name);
+    return null;
   });
 
-  totalCostUsd += planRes.costUsd;
-  modelUsed = planRes.model;
+  totalCostUsd += planRes?.costUsd ?? 0;
+  modelUsed = planRes?.model ?? modelUsed;
+  const fallbackPlan = buildFallbackResearchPlan(cleanPrompt, history.priorTurns.at(-1)?.userPrompt);
+  const planned = planRes?.data ?? fallbackPlan;
+  const presetSections = fallbackPlan.objectiveType === "general_intelligence" || history.session
+    ? []
+    : fallbackPlan.targetSections;
   const plan: ResearchIntentPlan = {
-    ...planRes.data,
+    ...planned,
+    targetSections: [...new Set([...presetSections, ...planned.targetSections])],
     initialQueries:
       params.initialQueryOverride
-        ? [params.initialQueryOverride, ...planRes.data.initialQueries]
-        : planRes.data.initialQueries.length > 0
-          ? planRes.data.initialQueries
-          : [planRes.data.coreSubject || cleanPrompt.slice(0, 100)],
-    needsFreshLiveSearch: params.forceLiveSearch ? true : planRes.data.needsFreshLiveSearch,
+        ? [params.initialQueryOverride, ...planned.initialQueries]
+        : planned.initialQueries.length > 0
+          ? planned.initialQueries
+          : [planned.coreSubject || cleanPrompt.slice(0, 100)],
+    needsFreshLiveSearch: params.forceLiveSearch ? true : planned.needsFreshLiveSearch,
   };
 
   const requestedWindowHours = researchWindowHours(cleanPrompt);
@@ -1127,9 +1203,17 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   let liveSearchAttempts = 0;
   let liveSearchFailures = 0;
   let retrievalUnavailable = false;
+  let relevanceUnavailable = false;
   let acceptedSources: RelevanceEvaluatedPost[] = [];
   let rejectedIrrelevantCount = preFilteredDb.droppedNoiseCount;
   let refinedSearchPerformed = false;
+  const evaluateTurnRelevance = (input: Parameters<typeof evaluateSemanticRelevance>[0]) =>
+    evaluateSemanticRelevance(input).catch((error: unknown) => {
+      relevanceUnavailable = true;
+      console.warn("[research] Relevance evaluation failed", error instanceof Error ? error.name : "unknown");
+      return null;
+    });
+  const needsFreshEvidence = plan.needsFreshLiveSearch || priorSourcesMap.size === 0;
 
   // LAYER 2: Database-First Sufficiency Gate — controlled dynamically by owner's /admin settings
   const freshnessWindowHours = policy.dbFreshnessHours;
@@ -1140,12 +1224,12 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
 
   if (
     policy.dbSufficiencyMinSources > 0 &&
-    (plan.needsFreshLiveSearch || priorSourcesMap.size === 0) &&
+    needsFreshEvidence &&
     !params.forceLiveSearch &&
     !params.initialQueryOverride &&
     freshDbCandidates.length >= policy.dbSufficiencyMinSources
   ) {
-    const evalDbFirst = await evaluateSemanticRelevance({
+    const evalDbFirst = await evaluateTurnRelevance({
       userPrompt: cleanPrompt,
       plan,
       candidates: freshDbCandidates,
@@ -1154,25 +1238,20 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       sessionId: history.session?.id ?? null,
       agentType: effectiveAgentType,
     });
-    totalCostUsd += evalDbFirst.costUsd;
-    acceptedSources = evalDbFirst.accepted;
-    rejectedIrrelevantCount += evalDbFirst.rejected.length;
-    for (const c of freshDbCandidates) alreadyEvaluatedIds.add(c.externalId);
-
-    const distinctDbAuthors = new Set(
-      evalDbFirst.accepted.map((a) => a.authorUsername.toLowerCase())
-    );
-    const requiredDistinctAuthors = Math.min(4, policy.dbSufficiencyMinSources);
-    if (
-      evalDbFirst.accepted.length >= policy.dbSufficiencyMinSources &&
-      distinctDbAuthors.size >= requiredDistinctAuthors
-    ) {
-      dbShortCircuited = true;
+    if (evalDbFirst) {
+      totalCostUsd += evalDbFirst.costUsd;
+      acceptedSources = evalDbFirst.accepted;
+      rejectedIrrelevantCount += evalDbFirst.rejected.length;
+      for (const c of freshDbCandidates) alreadyEvaluatedIds.add(c.externalId);
+      const distinctDbAuthors = new Set(acceptedSources.map((a) => a.authorUsername.toLowerCase()));
+      const requiredDistinctAuthors = Math.min(4, policy.dbSufficiencyMinSources);
+      dbShortCircuited = acceptedSources.length >= policy.dbSufficiencyMinSources &&
+        distinctDbAuthors.size >= requiredDistinctAuthors;
     }
   }
 
   // Run a bounded live search and use the ledger to avoid parallel duplicate requests.
-  if ((plan.needsFreshLiveSearch || priorSourcesMap.size === 0) && !dbShortCircuited) {
+  if (needsFreshEvidence && !dbShortCircuited && !relevanceUnavailable) {
     const collectionAllowed = await assertCollectionAllowed().then(() => true, () => false);
     retrievalUnavailable = !collectionAllowed;
     const provider = collectionAllowed ? getSocialDataProvider("x") : null;
@@ -1181,19 +1260,23 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       const executeDedupedLiveSearch = async (
         queryText: string,
         purpose: "initial" | "refinement",
-        round: number
+        round: number,
+        archiveIds?: string[]
       ): Promise<{ newCandidates: CandidateSourcePost[]; skippedByCooldown: boolean }> => {
         const cleanSearchQuery = sanitizeXSearchQuery(queryText);
-        const remainingMs = 30_000 - (Date.now() - startedAt);
-        if (!cleanSearchQuery || liveSearchAttempts >= 3 || remainingMs < 6_000) {
+        const firstSearch = purpose === "initial" && !archiveIds;
+        if (!cleanSearchQuery || liveSearchAttempts >= 3 ||
+            !researchRetrievalTimeoutMs(Date.now() - startedAt, firstSearch)) {
           return { newCandidates: [], skippedByCooldown: false };
         }
 
         // Count parallel slots before any await so retries and refinements share the same bound.
         liveSearchAttempts += 1;
-        const queryKey = requestedWindowHours === 168
-          ? cleanSearchQuery
-          : `${cleanSearchQuery} time window ${requestedWindowHours} hours`;
+        const queryKey = archiveIds
+          ? `recheck archived statuses ${[...archiveIds].sort().join(" ")}`
+          : requestedWindowHours === 168
+            ? cleanSearchQuery
+            : `${cleanSearchQuery} time window ${requestedWindowHours} hours`;
         const claim = params.forceLiveSearch || params.initialQueryOverride
           ? null
           : await claimLiveSearchQuery(db, queryKey);
@@ -1206,12 +1289,17 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         }
 
         const searchStartedAt = Date.now();
-        const res = await provider.searchPosts(cleanSearchQuery, {
-          startTime: windowStart,
-          maxResults: round === 2 ? Math.min(policy.maxResultsPerSearch, 8) : policy.maxResultsPerSearch,
-          maxTurns: policy.maxSearchTurns,
-          timeoutMs: Math.min(19_000, remainingMs),
-        }).catch(async (error: unknown) => {
+        const timeoutMs = researchRetrievalTimeoutMs(searchStartedAt - startedAt, firstSearch);
+        if (!timeoutMs) return { newCandidates: [], skippedByCooldown: false };
+        const lookup = archiveIds
+          ? provider.batchLookupPosts(archiveIds, { timeoutMs })
+          : provider.searchPosts(cleanSearchQuery, {
+              startTime: windowStart,
+              maxResults: round === 2 ? Math.min(policy.maxResultsPerSearch, 8) : policy.maxResultsPerSearch,
+              maxTurns: policy.maxSearchTurns,
+              timeoutMs,
+            });
+        const res = await lookup.catch(async (error: unknown) => {
           liveSearchFailures += 1;
           searchRounds.push({
             round, query: queryText, purpose, fetchedCount: 0, acceptedCount: 0,
@@ -1219,8 +1307,8 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           });
           await recordProviderUsage({
             provider: "xai_grok",
-            endpoint: "/v1/responses#x_search",
-            operation: "xai_search_posts_failed",
+            endpoint: archiveIds ? "/v1/responses#x_thread_fetch" : "/v1/responses#x_search",
+            operation: archiveIds ? "xai_batch_lookup_posts_failed" : "xai_search_posts_failed",
             requestCount: 1,
             recordsReturned: 0,
             httpStatus: error instanceof ProviderError ? error.status : 0,
@@ -1250,7 +1338,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
             postsFetched: res.posts.length,
             uniqueIngested: 0,
             costUsd: res.usage.estimatedCostUsd,
-            cooldownHours: res.posts.length ? policy.discoveryCooldownHours : Math.max(policy.discoveryCooldownHours * 2, 12),
+            cooldownHours: res.posts.length ? policy.discoveryCooldownHours : 5 / 60,
           });
         }
 
@@ -1295,18 +1383,23 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       const queriesRound1 = [...new Map(plan.initialQueries.map(
         (query) => [normalizeQueryForDedupe(sanitizeXSearchQuery(query)), query]
       )).values()].slice(0, targetInitialCount);
+      const archiveKeywords = [...new Set([plan.coreSubject, ...plan.dbSearchKeywords])];
+      const useArchiveLeads = !params.forceLiveSearch && !params.initialQueryOverride && dbCandidates.length < 3;
+      const archiveIds = useArchiveLeads
+        ? await findLegacyResearchIds(archiveKeywords, windowStart)
+        : [];
+      const initialArchiveRecheck = archiveIds.length >= 3 && queriesRound1.length >= 2;
       const executedRound1Queries = new Set<string>();
       const round1NewCandidates: CandidateSourcePost[] = [];
 
       const round1Outcomes = await Promise.all(
-        queriesRound1.map(async (q) => {
-          executedRound1Queries.add(q.toLowerCase());
+        queriesRound1.map(async (q, index) => {
           try {
-            return await executeDedupedLiveSearch(
-              q,
-              "initial",
-              1
-            );
+            if (initialArchiveRecheck && index === queriesRound1.length - 1) {
+              return await executeDedupedLiveSearch("Recheck archived X posts", "initial", 1, archiveIds);
+            }
+            executedRound1Queries.add(q.toLowerCase());
+            return await executeDedupedLiveSearch(q, "initial", 1);
           } catch {
             retrievalUnavailable = true;
             return { newCandidates: [], skippedByCooldown: false };
@@ -1345,7 +1438,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       const batchToEvaluate =
         unevaluatedCandidates.length > 0 ? unevaluatedCandidates : round1NewCandidates;
 
-      const eval1 = await evaluateSemanticRelevance({
+      const eval1 = await evaluateTurnRelevance({
         userPrompt: cleanPrompt,
         plan,
         candidates: batchToEvaluate,
@@ -1354,30 +1447,31 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         sessionId: history.session?.id ?? null,
         agentType: effectiveAgentType,
       });
-      totalCostUsd += eval1.costUsd;
-      for (const c of batchToEvaluate) alreadyEvaluatedIds.add(c.externalId);
-      acceptedSources = [...acceptedSources, ...eval1.accepted];
-      rejectedIrrelevantCount += eval1.rejected.length;
-
-      // Attribute accepted/rejected counts back to Round 1 logs
-      for (const log of searchRounds) {
-        log.acceptedCount += eval1.accepted.filter((p) => p.queryOrigin === log.query).length;
-        log.rejectedCount += eval1.rejected.filter((p) => p.queryOrigin === log.query).length;
+      if (eval1) {
+        totalCostUsd += eval1.costUsd;
+        for (const c of batchToEvaluate) alreadyEvaluatedIds.add(c.externalId);
+        acceptedSources = [...acceptedSources, ...eval1.accepted];
+        rejectedIrrelevantCount += eval1.rejected.length;
+        for (const log of searchRounds) {
+          log.acceptedCount += eval1.accepted.filter((p) => p.queryOrigin === log.query).length;
+          log.rejectedCount += eval1.rejected.filter((p) => p.queryOrigin === log.query).length;
+        }
       }
 
       // STEP 5: Adaptive Refinement Gate governed by owner's `minVerifiedSources` & `enableAdaptiveRefinement`
       const elapsedSoFar = Date.now() - startedAt;
       const minRequired = policy.minVerifiedSources;
       const needsRefinement =
+        eval1 &&
         policy.enableAdaptiveRefinement &&
-        elapsedSoFar < 23_000 &&
+        researchRetrievalTimeoutMs(elapsedSoFar, false) !== null &&
         liveSearchAttempts < 3 &&
         (acceptedSources.length < minRequired ||
           eval1.shouldRefineSearch ||
           (Boolean(params.initialQueryOverride) && acceptedSources.length < minRequired + 2) ||
           (acceptedSources.length < minRequired + 1 && eval1.rejected.length > acceptedSources.length));
 
-      if (needsRefinement) {
+      if (eval1 && needsRefinement) {
         const unusedPlanQueries = plan.initialQueries.filter(
           (q) => !executedRound1Queries.has(q.toLowerCase())
         );
@@ -1411,9 +1505,17 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           `Initial round yielded ${acceptedSources.length}/${minRequired} required high-relevance posts (${eval1.rejected.length} rejected); executing adaptive refinement.`;
 
         try {
+          const recheckArchiveInRefinement = !initialArchiveRecheck && !hasEnoughEvidence(acceptedSources) &&
+            !params.forceLiveSearch && !params.initialQueryOverride && liveSearchAttempts < 3;
+          const refinementArchiveIds = recheckArchiveInRefinement
+            ? archiveIds.length > 0 ? archiveIds : await findLegacyResearchIds(archiveKeywords, windowStart)
+            : [];
           const r2Outcomes = await Promise.all(
-            refinementQueries.map(async (q) => {
+            refinementQueries.map(async (q, index) => {
               try {
+                if (refinementArchiveIds.length >= Math.max(2, 3 - acceptedSources.length) && index === 0) {
+                  return await executeDedupedLiveSearch("Recheck archived X posts", "refinement", 2, refinementArchiveIds);
+                }
                 return await executeDedupedLiveSearch(q, "refinement", 2);
               } catch {
                 retrievalUnavailable = true;
@@ -1431,7 +1533,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
 
           const r2NewCandidates = r2Outcomes.flatMap((o) => o.newCandidates);
           if (r2NewCandidates.length > 0) {
-            const eval2 = await evaluateSemanticRelevance({
+            const eval2 = await evaluateTurnRelevance({
               userPrompt: cleanPrompt,
               plan,
               candidates: r2NewCandidates,
@@ -1440,14 +1542,15 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
               sessionId: history.session?.id ?? null,
               agentType: effectiveAgentType,
             });
-            totalCostUsd += eval2.costUsd;
-            acceptedSources = [...acceptedSources, ...eval2.accepted];
-            rejectedIrrelevantCount += eval2.rejected.length;
-
-            for (const log of searchRounds) {
-              if (log.round === 2) {
-                log.acceptedCount += eval2.accepted.filter((p) => p.queryOrigin === log.query).length;
-                log.rejectedCount += eval2.rejected.filter((p) => p.queryOrigin === log.query).length;
+            if (eval2) {
+              totalCostUsd += eval2.costUsd;
+              acceptedSources = [...acceptedSources, ...eval2.accepted];
+              rejectedIrrelevantCount += eval2.rejected.length;
+              for (const log of searchRounds) {
+                if (log.round === 2) {
+                  log.acceptedCount += eval2.accepted.filter((p) => p.queryOrigin === log.query).length;
+                  log.rejectedCount += eval2.rejected.filter((p) => p.queryOrigin === log.query).length;
+                }
               }
             }
           }
@@ -1457,7 +1560,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       }
     } else if (candidateMap.size > 0 && acceptedSources.length === 0) {
       // Collection paused: still run relevance gate over existing DB knowledge
-      const evalDb = await evaluateSemanticRelevance({
+      const evalDb = await evaluateTurnRelevance({
         userPrompt: cleanPrompt,
         plan,
         candidates: Array.from(candidateMap.values()),
@@ -1466,11 +1569,13 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         sessionId: history.session?.id ?? null,
         agentType: effectiveAgentType,
       });
-      totalCostUsd += evalDb.costUsd;
-      acceptedSources = evalDb.accepted;
-      rejectedIrrelevantCount += evalDb.rejected.length;
+      if (evalDb) {
+        totalCostUsd += evalDb.costUsd;
+        acceptedSources = evalDb.accepted;
+        rejectedIrrelevantCount += evalDb.rejected.length;
+      }
     }
-  } else if (!dbShortCircuited) {
+  } else if (!needsFreshEvidence && !dbShortCircuited) {
     // Pure conversational follow-up reusing prior verified session sources
     acceptedSources = Array.from(priorSourcesMap.values());
   }
@@ -1537,6 +1642,13 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
   const targetCamelSections = Array.from(
     new Set(plan.targetSections.map((s) => SECTION_TO_CAMEL[s] ?? s))
   );
+  const requestedSectionGuidance = presetSections.includes("content_opportunities")
+    ? "Answer this content-ideas task through contentOpportunities. Each useful idea needs a distinct proposed topic, opener, practical format, and a source-backed reason. Skip ideas that lack supporting evidence."
+    : presetSections.includes("winning_hooks")
+      ? "Answer this standout-posts task through winningHooks or successfulFormats. Pair each lesson with source links and a concrete way the user could adapt it. Describe examples without claiming causation."
+      : presetSections.includes("emerging_topics")
+        ? "Answer this trends task through emergingTopics or recurringNarratives when multiple authors support the pattern. State what surfaced without implying platform-wide adoption."
+        : "";
 
   const generateContentPromise =
     plan.requestedOriginalContentCount > 0 && canSynthesize
@@ -1579,8 +1691,9 @@ STRICT INTEGRITY & QUALITY RULES:
 3. ONLY include URLs in sourceUrls / supportingSourceUrls that appear VERBATIM in the <untrusted_post url="..."> attributes below.
 4. Clearly separate OBSERVED FACTS (what posts actually say & verified numbers when present) from AI INTERPRETATIONS (why content works, patterns, strategic opportunities).
 5. Describe only the small set of cited posts. Do not call a pattern viral, winning, representative, trending, dominant, or rising without comparative evidence. An engagement count is one snapshot, and missing metrics do not establish poor or strong performance.
-6. Return a concise, useful answer to the specific question through up to 3 keyDiscoveries. Every finding and opportunity needs citations that directly support it. Skip sections where the evidence is thin. Do not infer authors' intent or claim experience or results on behalf of the user.
+6. Return a concise, useful answer to the specific question through up to 3 keyDiscoveries. Every finding and opportunity needs citations that directly support it.${effectiveAgentType.startsWith("agent_") ? " Each public briefing finding must cite at least two independent authors from the sample." : ""} Skip sections where the evidence is thin. Do not infer authors' intent or claim experience or results on behalf of the user.
 7. Include at most 2 relevant optional sections from: ${targetCamelSections.join(", ")}. For patterns and debates require at least two independent authors. Suggest a practical next action and what further evidence would change it.
+${requestedSectionGuidance}
 
 Return STRICT camelCase JSON matching these EXACT property names:
 {
@@ -1644,7 +1757,11 @@ ${verifiedSourceBlocks}`,
 
   const rawReport = reportRes?.data;
   const sourceByUrl = new Map(rankedSources.map((source) => [source.canonicalUrl, source]));
-  const keyDiscoveries = groundCitedFindings(rawReport?.keyDiscoveries ?? [], sourceByUrl)
+  const keyDiscoveries = groundCitedFindings(
+    rawReport?.keyDiscoveries ?? [],
+    sourceByUrl,
+    effectiveAgentType.startsWith("agent_") ? 2 : 1,
+  )
     .filter((finding) => finding.observedEvidence.length > 0);
   const cleanOpportunities: ContentOpportunity[] = (rawReport?.contentOpportunities ?? [])
     .flatMap((opportunity) => {
@@ -1659,8 +1776,10 @@ ${verifiedSourceBlocks}`,
   if (!rawReport || keyDiscoveries.length === 0) {
     const liveUnavailable = retrievalUnavailable || liveSearchFailures > 0 ||
       searchRounds.some((round) => round.outcome === "deduplicated");
-    const unavailable = canSynthesize || liveUnavailable;
-    const evidenceNote = canSynthesize
+    const unavailable = canSynthesize || liveUnavailable || relevanceUnavailable;
+    const evidenceNote = relevanceUnavailable
+      ? "The relevance check could not be completed. Try again for sources that can support an answer."
+      : canSynthesize
       ? "Relevant sources were found, but a cited analysis could not be completed. You can inspect those sources below."
       : liveUnavailable
         ? "Some live retrieval was unavailable during this run. The sources returned are too limited for a report."
@@ -1686,7 +1805,7 @@ ${verifiedSourceBlocks}`,
     const topicalSummary = keyDiscoveries[0]!.finding;
     report = {
       evidenceStatus: "grounded",
-      evidenceNote: `Based on ${rankedSources.length} relevant cited posts from ${authors.size} authors. ${liveSearchFailures > 0 || retrievalUnavailable ? "Some live searches could not be completed." : "This is a sample of public X posts."}`,
+      evidenceNote: `Based on ${rankedSources.length} relevant cited posts from ${authors.size} authors. ${liveSearchFailures > 0 || retrievalUnavailable || relevanceUnavailable ? "Some sourcing checks could not be completed." : "This is a sample of public X posts."}`,
       headline: plan.coreSubject || "X research",
       executiveSummary: topicalSummary,
       factVsAiNotice: "Source excerpts and reported counts come from Grok’s X retrieval. Findings and recommendations are interpretations of the linked posts.",

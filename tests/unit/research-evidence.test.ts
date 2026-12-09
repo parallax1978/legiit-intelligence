@@ -4,6 +4,7 @@ import {
   hasEnoughEvidence,
   isCitedResearchSource,
   isWithinResearchWindow,
+  researchRetrievalTimeoutMs,
   researchWindowHours,
   summarizeObservedMetrics,
 } from "@/lib/intelligence/evidence";
@@ -73,10 +74,20 @@ describe("research evidence", () => {
     const now = Date.parse("2026-11-09T08:00:00.000Z");
     expect(researchWindowHours("What changed in the past 6 hours?")).toBe(6);
     expect(researchWindowHours("What changed in the last 2 weeks?")).toBe(336);
+    expect(researchWindowHours("What should I create about local SEO today? Use recent X posts.")).toBe(168);
+    expect(researchWindowHours("What are founders talking about on X today?")).toBe(24);
+    expect(researchWindowHours("Find SEO trends today")).toBe(24);
     expect(isWithinResearchWindow(first.publishedAt, 6, now)).toBe(false);
     expect(isWithinResearchWindow(first.publishedAt, 24, now)).toBe(true);
     expect(isWithinResearchWindow("2026-11-10T00:00:00.000Z", 168, now)).toBe(false);
     expect(isWithinResearchWindow("", 168, now)).toBe(false);
+  });
+
+  it("gives initial searches their full allowance and skips late refinement calls", () => {
+    expect(researchRetrievalTimeoutMs(12_000, true)).toBe(26_000);
+    expect(researchRetrievalTimeoutMs(30_000, false)).toBe(24_000);
+    expect(researchRetrievalTimeoutMs(34_000, false)).toBeNull();
+    expect(researchRetrievalTimeoutMs(46_500, true)).toBeNull();
   });
 
   it("displays only observed metrics, preserving zero and accounting for gaps", () => {

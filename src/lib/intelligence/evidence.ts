@@ -29,7 +29,9 @@ export function researchWindowHours(prompt: string): number {
     const multiplier = unit.startsWith("week") ? 168 : unit.startsWith("day") ? 24 : 1;
     return Math.max(1, Math.min(720, amount * multiplier));
   }
-  if (/\b(today|last day|past day)\b/i.test(prompt)) return 24;
+  const explicitSourceToday = /\b(last day|past day|on X today|from today|published today|posted today|trending today|what happened today)\b/i.test(prompt);
+  const creatingToday = /\b(?:create|write|draft|publish|make|(?:should|can) I post)\b[^.!?]*\btoday\b/i.test(prompt);
+  if (explicitSourceToday || (/\btoday\b/i.test(prompt) && !creatingToday)) return 24;
   if (/\b(this month|last month|past month)\b/i.test(prompt)) return 720;
   return 168;
 }
@@ -37,6 +39,12 @@ export function researchWindowHours(prompt: string): number {
 export function isWithinResearchWindow(publishedAt: string, hours: number, now = Date.now()): boolean {
   const timestamp = Date.parse(publishedAt);
   return timestamp <= now && timestamp >= now - hours * 3_600_000;
+}
+
+export function researchRetrievalTimeoutMs(elapsedMs: number, isFirstRound: boolean): number | null {
+  const remaining = 54_000 - elapsedMs;
+  const minimum = isFirstRound ? 18_000 : 22_000;
+  return remaining >= minimum ? Math.min(26_000, remaining) : null;
 }
 
 export function groundCitedFindings<T extends { sourceUrls: string[] }>(

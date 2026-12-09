@@ -171,7 +171,7 @@ export interface SocialDataProvider {
     options?: { maxResults?: number; paginationToken?: string; sinceId?: string }
   ): Promise<ProviderTimelineResult>;
 
-  batchLookupPosts(externalPostIds: string[]): Promise<ProviderBatchPostsResult>;
+  batchLookupPosts(externalPostIds: string[], options?: { timeoutMs?: number }): Promise<ProviderBatchPostsResult>;
 
   getUserMentions?(
     externalUserId: string,

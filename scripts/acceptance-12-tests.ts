@@ -43,27 +43,55 @@ async function main() {
   const agentResults: unknown[] = [];
   let discoverResult: unknown = null;
   let workerResult: unknown = null;
+  const preBriefingsRes = await fetch(`${BASE}/api/intelligence/briefings`).then((r) => r.json());
+  const existingTypes = new Set(
+    ((preBriefingsRes.briefings ?? []) as Array<{ briefing_type: string }>).map(
+      (b) => b.briefing_type
+    )
+  );
+  const forceBriefings = process.env.ACCEPTANCE_FORCE_BRIEFINGS === "true";
+
   if (CRON_SECRET) {
-    for (const type of ["trending_now", "content_opportunities", "controversial_discussions"]) {
+    const missingTypes = ["trending_now", "content_opportunities", "controversial_discussions"].filter(
+      (t) => forceBriefings || !existingTypes.has(t)
+    );
+    if (missingTypes.length > 0) {
+      for (const type of missingTypes) {
+        const started = Date.now();
+        const r = await fetch(`${BASE}/api/cron/agents?type=${type}&force=true`, {
+          headers: { Authorization: `Bearer ${CRON_SECRET}` },
+        });
+        const text = await r.text();
+        let j: Record<string, unknown> = {};
+        try {
+          j = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          j = { error: text.slice(0, 300) };
+        }
+        agentResults.push({
+          type,
+          status: r.status,
+          durationMs: Date.now() - started,
+          ok: j.ok,
+          result: j.result ?? j.error,
+        });
+        console.log(`  Agent ${type}: HTTP ${r.status} (${Date.now() - started}ms)`);
+      }
+    } else {
+      // All 3 briefings are already live & fresh — verify $0 cadence gating on /api/cron/agents
       const started = Date.now();
-      const r = await fetch(`${BASE}/api/cron/agents?type=${type}&force=true`, {
+      const r = await fetch(`${BASE}/api/cron/agents`, {
         headers: { Authorization: `Bearer ${CRON_SECRET}` },
       });
-      const text = await r.text();
-      let j: Record<string, unknown> = {};
-      try {
-        j = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        j = { error: text.slice(0, 300) };
-      }
+      const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
       agentResults.push({
-        type,
+        type: "cadence_check",
         status: r.status,
         durationMs: Date.now() - started,
         ok: j.ok,
         result: j.result ?? j.error,
       });
-      console.log(`  Agent ${type}: HTTP ${r.status} (${Date.now() - started}ms)`);
+      console.log(`  Agent cadence check: HTTP ${r.status} (${Date.now() - started}ms)`);
     }
 
     // Trigger one bounded discovery + worker cycle to prove autonomous DB expansion

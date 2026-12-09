@@ -3,9 +3,9 @@
 -- External IDs are stored as TEXT. All timestamps are UTC TIMESTAMPTZ.
 -- Missing metrics MUST be NULL, never coerced to 0.
 
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA extensions;
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
 
 -- 1. Platforms
 CREATE TABLE IF NOT EXISTS public.platforms (

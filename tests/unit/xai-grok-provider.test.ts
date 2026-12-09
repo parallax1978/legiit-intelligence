@@ -138,6 +138,16 @@ describe("xAI Grok Responses API (x_search) Provider Adapter", () => {
     expect(result.usage.xPostsFetched).toBe(1);
   });
 
+  it("normalizes a cited media permalink and an explicit English label", async () => {
+    const post = { ...samplePost(SEO_POST_ID), language: "English" };
+    const provider = providerWithPosts([post], [`${post.url}/photo/1?src=share`]);
+    const result = await provider.searchPosts("Technical SEO");
+
+    expect(result.posts).toHaveLength(1);
+    expect(result.posts[0]?.canonicalUrl).toBe(post.url);
+    expect(result.posts[0]?.provenance.citationUrl).toBe(post.url);
+  });
+
   it("uses date and cursor bounds for search results", async () => {
     const future = snowflakeId(Date.now() + 3_600_000);
     const second = snowflakeId(POST_TIME + 1);

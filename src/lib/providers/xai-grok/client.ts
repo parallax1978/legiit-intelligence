@@ -171,7 +171,7 @@ interface XPostReference {
 function parseXPostReference(value: unknown): XPostReference | null {
   if (typeof value !== "string") return null;
   const match = value.trim().match(
-    /^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:i\/web|([a-z0-9_]{1,15}))\/status\/([1-9]\d{4,18})\/?(?:[?#][^\s]*)?$/i
+    /^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:i\/web|([a-z0-9_]{1,15}))\/status\/([1-9]\d{4,18})(?:\/(?:photo|video)\/[1-9]\d*)?\/?(?:[?#][^\s]*)?$/i
   );
   const externalId = parseStatusId(match?.[2]);
   if (!match || !externalId) return null;
@@ -454,7 +454,7 @@ export class XaiGrokProvider implements SocialDataProvider {
 
     for (const item of rawPostList) {
       if (posts.length >= selection.maxResults) break;
-      if (typeof item.language !== "string" || !/^en(?:-[a-z]{2})?$/i.test(item.language)) {
+      if (typeof item.language !== "string" || !/^(?:en(?:[-_][a-z]{2})?|eng|english)$/i.test(item.language.trim())) {
         filteredNonEnglishCount += 1;
         continue;
       }

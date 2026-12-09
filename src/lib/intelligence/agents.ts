@@ -35,7 +35,7 @@ const AUTONOMOUS_AGENT_MISSIONS: AgentMission[] = [
     briefingType: "content_opportunities",
     topicSlug: "seo",
     prompt:
-      "What recurring SEO and AI search problems are practitioners discussing on X this week? Cite at least two independent authors per finding and suggest a specific topic a marketer could publish about.",
+      "What should I create about SEO today? Find a recurring SEO or AI search problem from recent posts on X. Cite at least two independent authors in the finding and suggest a specific topic a marketer could publish about.",
   },
   {
     briefingType: "controversial_discussions",

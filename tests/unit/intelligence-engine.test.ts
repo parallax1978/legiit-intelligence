@@ -1,9 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { callGrokStructuredJson, sanitizeUntrustedBlock } from "@/lib/intelligence/grok-json";
-import { buildFallbackResearchPlan, sanitizeXSearchQuery } from "@/lib/intelligence/engine";
+import { buildFallbackResearchPlan, resolveReportSourceReferences, sanitizeXSearchQuery } from "@/lib/intelligence/engine";
 import { z } from "zod";
 
 describe("Autonomous Intelligence Engine Helpers & Safeguards", () => {
+  it("resolves compact report references only to posts actually provided for analysis", () => {
+    const source = "https://x.com/example/status/2000100000000000000";
+    const other = "https://x.com/unknown/status/2000200000000000000";
+    expect(resolveReportSourceReferences({
+      winningHooks: [{ sourceUrls: ["s1", "S99", other] }],
+      contentOpportunities: [{ supportingSourceUrls: [source] }],
+    }, [source])).toEqual({
+      winningHooks: [{ sourceUrls: [source] }],
+      contentOpportunities: [{ supportingSourceUrls: [source] }],
+    });
+  });
   it("keeps preset topics and task intent when the planner is unavailable", () => {
     const plan = buildFallbackResearchPlan(
       "What should I create about Local SEO for dental clinics today? Give me specific angles."

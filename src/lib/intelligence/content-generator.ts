@@ -101,7 +101,7 @@ Objectives: ${params.businessContext.contentObjectives || "Not specified"}`
     agentType: params.agentType,
     schema: GeneratedPiecesSchema,
     temperature: 0.55,
-    maxTokens: 2800,
+    maxTokens: 4000,
     systemPrompt: `You are Legiit Intelligence's original content strategist powered by Grok.
 STRICT RULES:
 - Generate ${boundedCount} GENUINELY ORIGINAL ${params.contentFormat} pieces tailored specifically for ${params.targetPlatform}.

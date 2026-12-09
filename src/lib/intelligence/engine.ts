@@ -635,7 +635,7 @@ async function evaluateSemanticRelevance(params: {
     agentType: params.agentType,
     schema: RelevanceBatchSchema,
     temperature: 0.05,
-    maxTokens: 1400,
+    maxTokens: 2200,
     systemPrompt: `You are Legiit Intelligence's strict Semantic Relevance Gate.
 Your ONLY job is to separate genuinely relevant, high-signal posts from off-topic, tangential, hashtag-stuffed, spam, or job-listing noise BEFORE ranking or synthesis.
 CRITICAL RULES:
@@ -644,7 +644,7 @@ CRITICAL RULES:
 - Mark as "tangential" (30-59) or "irrelevant" (0-29) if the keyword only appears in a hashtag, username, bio, spam promo, unrelated industry (e.g. gardening/crypto pump when researching SEO), or vague platitude.
 - Set satisfiesObjective=true ONLY for "central" or strong "supporting" posts (score >= 60).
 - Keep every "reason" ultra-brief (max 10 words) for fast structured evaluation.
-- If fewer than 5 posts pass OR the batch misses an important angle of the user's question (and roundNumber === 1), set shouldRefineSearch=true and propose ONE distinct, sharper refinedQuery for x_search.
+- If fewer than 5 posts pass OR the batch misses an important angle of the user's question (and roundNumber === 1), set shouldRefineSearch=true and propose ONE distinct, sharper refinedQuery for X search: use 4-9 plain English words ONLY (NEVER use site:, after:, before:, min_faves:, filter:, or OR/AND boolean operators).
 Return strict JSON: {"evaluations": [{"externalId": "...", "relevanceLevel": "central|supporting|tangential|irrelevant", "relevanceScore": 0-100, "satisfiesObjective": true|false, "reason": "short <=10 words"}], "shouldRefineSearch": true|false, "refinementReason": "...", "refinedQuery": "..."}.`,
     userPrompt: `User Objective: ${params.userPrompt}
 Core Subject: ${params.plan.coreSubject}
@@ -728,6 +728,23 @@ function rankRelevantSources(
 function filterValidUrls(urls: string[] | undefined, validSet: Set<string>): string[] {
   if (!urls) return [];
   return Array.from(new Set(urls.filter((u) => validSet.has(u))));
+}
+
+/**
+ * Strips web-search / legacy operator syntax (`site:`, `after:`, `min_faves:`, `OR`, `-filter:`)
+ * that causes Grok x_search to return zero results or stall.
+ */
+export function sanitizeXSearchQuery(raw: string): string {
+  const cleaned = raw
+    .replace(/\b(?:site|after|before|inurl|intitle|lang|min_faves|min_retweets|min_replies|from|to):[^\s)]+/gi, " ")
+    .replace(/(?:^|\s)-?(?:filter|is):[^\s)]+/gi, " ")
+    .replace(/(?:^|\s)-[a-z0-9_]+/gi, " ")
+    .replace(/\b(?:OR|AND)\b/g, " ")
+    .replace(/[()"']/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = cleaned.split(" ").filter(Boolean);
+  return words.slice(0, 12).join(" ");
 }
 
 /**
@@ -949,22 +966,22 @@ Content Objectives: ${effectiveBusinessContext.contentObjectives ?? "Not specifi
       !history.session && !params.initialQueryOverride
         ? {
             contentHash: cacheKey,
-            promptVersion: "intent-plan-v3",
+            promptVersion: "intent-plan-v4",
             taskType: "research_filter",
           }
         : undefined,
     schema: IntentPlanSchema,
     temperature: 0.15,
-    maxTokens: 550,
+    maxTokens: 1100,
     systemPrompt: `You are the Autonomous Research Planner for Legiit Intelligence. Today's date is ${todayIsoDate}.
 Analyze the user's natural-language question, conversation history, and business context to produce a surgical research strategy for current English X content via Grok x_search.
 RULES:
 - Never require the user to specify hashtags, competitors, or creators.
-- Craft 2 distinct, domain-accurate initialQueries as a JSON array ranked sharpest-first that avoid ambiguity (e.g. ["search engine optimization Google rankings organic traffic", "technical SEO AEO traffic case study"]). NEVER hardcode outdated years like 2024 or 2025 into search queries.
-- Set strictInclusionCriteria and explicitExclusionCriteria to prevent off-topic/hashtag-spam/unrelated niches.
+- Craft 2 distinct, domain-accurate initialQueries as a JSON array ranked sharpest-first using 4-9 plain English words each (e.g. ["search engine optimization Google rankings organic traffic", "technical SEO AEO traffic case study"]). NEVER use OR, AND, site:, after:, before:, min_faves:, -filter:, or outdated years like 2024 or 2025.
+- Set concise 1-sentence strictInclusionCriteria, explicitExclusionCriteria, and strategySummary.
 - If this is a follow-up asking to evaluate, prioritize, compare, filter, or write original posts from findings ALREADY discovered in Conversation History (e.g. "Which of these appeal most to small business owners?" or "Give me 5 Facebook posts based on this research"), set needsFreshLiveSearch=false and set requestedOriginalContentCount & requestedTargetPlatform accordingly.
 - ONLY set needsFreshLiveSearch=true on a new session OR a follow-up explicitly asking to investigate a new topic further, search for additional examples, or find more/smaller creators.
-- Pick only the relevant targetSections from: key_discoveries, emerging_topics, recurring_narratives, winning_hooks, controversial_opinions, audience_frustrations, frequent_questions, successful_formats, notable_creators, performance_evidence, content_opportunities, original_content.
+- Pick 3-5 relevant targetSections from: key_discoveries, emerging_topics, recurring_narratives, winning_hooks, controversial_opinions, audience_frustrations, frequent_questions, successful_formats, notable_creators, performance_evidence, content_opportunities, original_content.
 Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":"...","subtopics":["..."],"entities":["..."],"strictInclusionCriteria":"...","explicitExclusionCriteria":"...","initialQueries":["...","..."],"dbSearchKeywords":["..."],"targetSections":["..."],"needsFreshLiveSearch":true,"preferUnknownCreators":false,"requestedOriginalContentCount":0,"requestedTargetPlatform":null,"strategySummary":"..."}.`,
     userPrompt: `User Question: ${cleanPrompt}\n\nUser Business Context:\n${bizContextBlock}\n\nConversation History:\n${priorContextBlock}`,
   });
@@ -1077,8 +1094,9 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
         costUsd: number;
         skippedByCooldown: boolean;
       }> => {
-        const normalizedQ = normalizeQueryForDedupe(queryText);
-        const queryHash = hashNormalizedQuery(queryText);
+        const cleanSearchQuery = sanitizeXSearchQuery(queryText) || queryText.trim();
+        const normalizedQ = normalizeQueryForDedupe(cleanSearchQuery);
+        const queryHash = hashNormalizedQuery(cleanSearchQuery);
 
         if (db && !allowCooldownBypass) {
           const { data: ledgerRow } = await db
@@ -1092,10 +1110,10 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
           }
         }
 
-        const res = await provider.searchPosts(queryText, {
+        const res = await provider.searchPosts(cleanSearchQuery, {
           maxResults: policy.maxResultsPerSearch,
           maxTurns: policy.maxSearchTurns,
-          timeoutMs: round === 1 ? (policy.initialSearchQueries > 1 ? 21_000 : 22_000) : 18_000,
+          timeoutMs: round === 1 ? 26_000 : 20_000,
         });
         const usageId = await recordProviderUsage(res.usage, {
           uniqueRecordsIngested: 0,
@@ -1395,7 +1413,7 @@ Return strict JSON with explicit arrays: {"objectiveType":"...","coreSubject":".
       agentType: effectiveAgentType,
       schema: ReportSchema,
       temperature: 0.25,
-      maxTokens: 2800,
+      maxTokens: 4500,
       systemPrompt: `You are Legiit Intelligence, an autonomous AI social media intelligence analyst powered by Grok.
 Produce an executive-grade, punchy, immediately actionable intelligence report tailored to the user's EXACT objective.
 
@@ -1405,13 +1423,13 @@ STRICT INTEGRITY & QUALITY RULES:
 3. ONLY include URLs in sourceUrls / supportingSourceUrls that appear VERBATIM in the <untrusted_post url="..."> attributes below.
 4. Clearly separate OBSERVED FACTS (what posts actually say & verified numbers when present) from AI INTERPRETATIONS (why content works, patterns, strategic opportunities).
 5. If some or all engagement numbers are "unavailable", explicitly state they are unavailable and still deliver deeply useful qualitative pattern, theme, hook, debate, and content opportunity intelligence.
-6. ALWAYS populate: headline, executiveSummary, factVsAiNotice, keyDiscoveries (3-4 items), recurringNarratives (2-3 items backed by MULTIPLE independent authors whenever present), notableCreators (3-5 verified handles from the provided sources), performanceEvidence, contentOpportunities (3-4 items), followUpSuggestions (3-4), and futureResearchLeads (2-3).
-7. ADAPT optional sections to the user's question — prioritize these camelCase sections: ${targetCamelSections.join(", ")}. Keep every field crisp and high-signal (no filler prose).
+6. ALWAYS populate concisely: headline, executiveSummary (3-4 sentences), factVsAiNotice (1-2 sentences), keyDiscoveries (3 items), recurringNarratives (2-3 items backed by MULTIPLE independent authors whenever present), notableCreators (3-4 verified handles from provided sources), performanceEvidence, contentOpportunities (3 items), followUpSuggestions (3), and futureResearchLeads (2).
+7. SELECTIVELY populate ONLY the 2-3 most relevant optional arrays from: ${targetCamelSections.join(", ")} (2-3 items each) and omit the rest. Keep every string crisp (1-2 sentences max, zero fluff) so the complete report stays focused and fast.
 
 Return STRICT camelCase JSON matching these EXACT property names:
 {
   "headline": "concise report title",
-  "executiveSummary": "3-5 sentence executive synthesis",
+  "executiveSummary": "3-4 sentence executive synthesis",
   "factVsAiNotice": "1-2 sentences distinguishing observed facts/metrics from AI assessments",
   "keyDiscoveries": [{"finding":"...","observedEvidence":"...","aiInterpretation":"...","sourceUrls":["https://..."]}],
   "emergingTopics": [{"topic":"...","momentumSignal":"...","whyNow":"...","sourceUrls":["https://..."]}],

@@ -1,0 +1,2 @@
+# Legiit Intelligence branding
+Use the supplied official brand guideline PDF as source of truth. Inter Regular typography; purple #8A12DC, pink #EB47AC, dark #101828, white #FFFFFF; purple-to-pink gradient. Preserve official logo lockup and chevron; use supplied logo artwork or request original asset if extraction is inadequate. Add Intelligence as a product descriptor without altering the Legiit mark. Premium responsive data-rich interface, accessible light and dark modes. English only.

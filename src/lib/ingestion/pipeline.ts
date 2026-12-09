@@ -1,0 +1,425 @@
+import "server-only";
+import { createServiceRoleClient } from "@/lib/supabase/server";
+import { getRuntimeCapabilities } from "@/lib/env";
+import { hashContent } from "@/lib/crypto/tokens";
+import {
+  FORMULA_VERSION,
+  computeEngagement,
+  computeFullPostScore,
+  type ComparablePostSample,
+  type MetricSnapshotInput,
+} from "@/lib/scoring/engine";
+import type {
+  NormalizedPost,
+  NormalizedProfile,
+  ProviderUsageEvent,
+} from "@/lib/providers/types";
+import type { ContentFormat } from "@/lib/supabase/types";
+
+export class CollectionGateBlockedError extends Error {
+  public readonly reasons: string[];
+  constructor(reasons: string[]) {
+    super(`Collection blocked: ${reasons.join(" ")}`);
+    this.name = "CollectionGateBlockedError";
+    this.reasons = reasons;
+  }
+}
+
+export async function assertCollectionAllowed(): Promise<void> {
+  const caps = getRuntimeCapabilities();
+  const reasons: string[] = [];
+
+  if (!caps.collectionEnvEnabled) {
+    reasons.push("COLLECTION_ENABLED environment flag is false.");
+  }
+  if (!caps.xBearerConfigured) {
+    reasons.push("X_BEARER_TOKEN is not configured.");
+  }
+  const db = createServiceRoleClient();
+  if (!db) {
+    reasons.push("Supabase service role is not configured.");
+    throw new CollectionGateBlockedError(reasons);
+  }
+
+  const { data } = await db
+    .from("system_settings")
+    .select("key, value")
+    .in("key", ["collection_enabled", "emergency_stop", "rights_verified"]);
+
+  const map = new Map(
+    (data ?? []).map((r) => [r.key as string, r.value as Record<string, unknown>])
+  );
+  if (map.get("emergency_stop")?.enabled) {
+    reasons.push("Emergency Stop is active.");
+  }
+  if (!map.get("rights_verified")?.verified) {
+    reasons.push("Owner has not marked X API data-use rights as verified.");
+  }
+  if (!map.get("collection_enabled")?.enabled) {
+    reasons.push("Owner collection master switch is disabled in Admin.");
+  }
+
+  if (reasons.length > 0) {
+    throw new CollectionGateBlockedError(reasons);
+  }
+}
+
+export async function recordProviderUsage(
+  usage: ProviderUsageEvent,
+  options?: { uniqueRecordsIngested?: number; jobId?: string }
+): Promise<void> {
+  const db = createServiceRoleClient();
+  if (!db) return;
+
+  await db.from("provider_usage").insert({
+    provider: usage.provider,
+    endpoint: usage.endpoint,
+    operation: usage.operation,
+    request_count: usage.requestCount,
+    records_returned: usage.recordsReturned,
+    unique_records_ingested: options?.uniqueRecordsIngested ?? 0,
+    http_status: usage.httpStatus,
+    latency_ms: usage.latencyMs,
+    rate_limit_remaining: usage.rateLimit.remaining,
+    rate_limit_reset_at: usage.rateLimit.resetAtIso,
+    estimated_cost_usd: usage.estimatedCostUsd,
+    job_id: options?.jobId ?? null,
+  });
+}
+
+export interface IngestionBatchSummary {
+  profilesUpserted: number;
+  postsSeen: number;
+  uniqueNewPosts: number;
+  duplicatePostsUpdated: number;
+  snapshotsInserted: number;
+  scoresRecomputed: number;
+  discoveredAuthorExternalIds: string[];
+}
+
+/**
+ * Idempotent ingestion pipeline:
+ * - Upserts profiles & appends profile_metrics snapshot.
+ * - Upserts posts keyed by (platform_id, external_id) so repeated ingestion NEVER duplicates posts.
+ * - Appends timestamped post_metrics snapshot with NULL preserved for unavailable fields.
+ * - Recomputes deterministic scores from persisted snapshots & author baselines.
+ */
+export async function ingestNormalizedBatch(params: {
+  profiles: NormalizedProfile[];
+  posts: NormalizedPost[];
+  defaultTopicId?: string | null;
+}): Promise<IngestionBatchSummary> {
+  const db = createServiceRoleClient();
+  if (!db) {
+    throw new Error("Supabase service client required for ingestion.");
+  }
+
+  const { data: xPlatform, error: platErr } = await db
+    .from("platforms")
+    .select("id")
+    .eq("slug", "x")
+    .single();
+  if (platErr || !xPlatform) {
+    throw new Error("Platform row for 'x' missing from database.");
+  }
+  const platformId = String(xPlatform.id);
+
+  // 1. Upsert profiles
+  const profileIdByExternalId = new Map<string, { id: string; followers: number | null }>();
+  const discoveredAuthorExternalIds: string[] = [];
+  let profilesUpserted = 0;
+
+  for (const profile of params.profiles) {
+    if (profile.isProtected) continue;
+
+    const { data: existing } = await db
+      .from("profiles")
+      .select("id, deletion_state")
+      .eq("platform_id", platformId)
+      .eq("external_id", profile.externalId)
+      .maybeSingle();
+
+    if (existing?.deletion_state === "tombstoned") {
+      // Respect existing tombstone — never re-hydrate tombstoned profiles
+      continue;
+    }
+
+    const { data: upserted, error } = await db
+      .from("profiles")
+      .upsert(
+        {
+          platform_id: platformId,
+          external_id: profile.externalId,
+          username: profile.username,
+          display_name: profile.displayName,
+          bio: profile.bio,
+          verified_type: profile.verifiedType,
+          profile_image_url: profile.profileImageUrl,
+          canonical_url: profile.canonicalUrl,
+          is_protected: false,
+          deletion_state: "active",
+          followers_count: profile.followersCount,
+          following_count: profile.followingCount,
+          post_count: profile.postCount,
+          listed_count: profile.listedCount,
+          account_created_at: profile.accountCreatedAt,
+          last_observed_at: profile.observedAt,
+          provenance: profile.provenance,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "platform_id,external_id" }
+      )
+      .select("id, followers_count")
+      .single();
+
+    if (!error && upserted) {
+      profilesUpserted += 1;
+      if (!existing) {
+        discoveredAuthorExternalIds.push(profile.externalId);
+      }
+      profileIdByExternalId.set(profile.externalId, {
+        id: String(upserted.id),
+        followers:
+          upserted.followers_count === null ? null : Number(upserted.followers_count),
+      });
+
+      await db.from("profile_metrics").insert({
+        profile_id: upserted.id,
+        observed_at: profile.observedAt,
+        followers_count: profile.followersCount,
+        following_count: profile.followingCount,
+        post_count: profile.postCount,
+        listed_count: profile.listedCount,
+        source_provider: profile.provenance.provider,
+      });
+    }
+  }
+
+  // 2. Upsert English posts + append timestamped metric snapshots
+  let uniqueNewPosts = 0;
+  let duplicatePostsUpdated = 0;
+  let snapshotsInserted = 0;
+  const affectedPostIds: Array<{
+    postId: string;
+    authorProfileId: string;
+    contentFormat: ContentFormat;
+    authorFollowers: number | null;
+  }> = [];
+
+  for (const post of params.posts) {
+    if (post.language.toLowerCase() !== "en") continue;
+
+    let authorRef = profileIdByExternalId.get(post.authorExternalId);
+    if (!authorRef) {
+      const { data: dbProf } = await db
+        .from("profiles")
+        .select("id, followers_count, deletion_state, is_protected")
+        .eq("platform_id", platformId)
+        .eq("external_id", post.authorExternalId)
+        .maybeSingle();
+
+      if (dbProf && dbProf.deletion_state === "active" && !dbProf.is_protected) {
+        authorRef = {
+          id: String(dbProf.id),
+          followers: dbProf.followers_count === null ? null : Number(dbProf.followers_count),
+        };
+        profileIdByExternalId.set(post.authorExternalId, authorRef);
+      }
+    }
+    if (!authorRef) continue;
+
+    const { data: existingPost } = await db
+      .from("posts")
+      .select("id, deletion_state")
+      .eq("platform_id", platformId)
+      .eq("external_id", post.externalId)
+      .maybeSingle();
+
+    if (existingPost?.deletion_state === "tombstoned") {
+      continue;
+    }
+
+    const engagement = computeEngagement(post.metrics);
+    const contentHash = hashContent(post.text);
+
+    const { data: upsertedPost, error: postErr } = await db
+      .from("posts")
+      .upsert(
+        {
+          platform_id: platformId,
+          external_id: post.externalId,
+          author_profile_id: authorRef.id,
+          author_external_id: post.authorExternalId,
+          text: post.text,
+          content_format: post.contentFormat,
+          post_type: post.postType,
+          language: "en",
+          published_at: post.publishedAt,
+          conversation_id: post.conversationId,
+          referenced_post_external_id: post.referencedPostExternalId,
+          canonical_url: post.canonicalUrl,
+          deletion_state: "active",
+          has_media: post.hasMedia,
+          media_types: post.mediaTypes,
+          entities: post.entities,
+          content_hash: contentHash,
+          latest_impressions: post.metrics.impressions,
+          latest_likes: post.metrics.likes,
+          latest_replies: post.metrics.replies,
+          latest_reposts: post.metrics.reposts,
+          latest_quotes: post.metrics.quotes,
+          latest_bookmarks: post.metrics.bookmarks,
+          latest_engagement: engagement.engagementTotal,
+          latest_metrics_observed_at: post.metrics.observedAt,
+          provenance: post.provenance,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "platform_id,external_id" }
+      )
+      .select("id")
+      .single();
+
+    if (postErr || !upsertedPost) continue;
+
+    if (existingPost) duplicatePostsUpdated += 1;
+    else uniqueNewPosts += 1;
+
+    const postId = String(upsertedPost.id);
+
+    const { error: snapErr } = await db.from("post_metrics").insert({
+      post_id: postId,
+      observed_at: post.metrics.observedAt,
+      impressions: post.metrics.impressions,
+      likes: post.metrics.likes,
+      replies: post.metrics.replies,
+      reposts: post.metrics.reposts,
+      quotes: post.metrics.quotes,
+      bookmarks: post.metrics.bookmarks,
+      engagement_total: engagement.engagementTotal,
+      engagement_definition_version: engagement.definitionVersion,
+      source_provider: post.provenance.provider,
+      raw_metric_keys: post.metrics.rawMetricKeys,
+    });
+    if (!snapErr) snapshotsInserted += 1;
+
+    if (params.defaultTopicId) {
+      await db.from("post_topics").upsert(
+        {
+          post_id: postId,
+          topic_id: params.defaultTopicId,
+          confidence: 0.65,
+          classifier_source: "keyword",
+          content_hash: contentHash,
+        },
+        { onConflict: "post_id,topic_id" }
+      );
+    }
+
+    affectedPostIds.push({
+      postId,
+      authorProfileId: authorRef.id,
+      contentFormat: post.contentFormat,
+      authorFollowers: authorRef.followers,
+    });
+  }
+
+  // 3. Recompute deterministic scores from persisted snapshots & author samples
+  let scoresRecomputed = 0;
+  for (const target of affectedPostIds) {
+    const ok = await recomputeScoreForPost(target);
+    if (ok) scoresRecomputed += 1;
+  }
+
+  return {
+    profilesUpserted,
+    postsSeen: params.posts.length,
+    uniqueNewPosts,
+    duplicatePostsUpdated,
+    snapshotsInserted,
+    scoresRecomputed,
+    discoveredAuthorExternalIds,
+  };
+}
+
+export async function recomputeScoreForPost(params: {
+  postId: string;
+  authorProfileId: string;
+  contentFormat: ContentFormat;
+  authorFollowers: number | null;
+}): Promise<boolean> {
+  const db = createServiceRoleClient();
+  if (!db) return false;
+
+  const [{ data: snapshots }, { data: peerPosts }] = await Promise.all([
+    db
+      .from("post_metrics")
+      .select("observed_at, impressions, likes, replies, reposts, quotes, bookmarks")
+      .eq("post_id", params.postId)
+      .order("observed_at", { ascending: true })
+      .limit(50),
+    db
+      .from("posts")
+      .select("id, published_at, content_format, latest_impressions, latest_engagement")
+      .eq("author_profile_id", params.authorProfileId)
+      .eq("content_format", params.contentFormat)
+      .eq("deletion_state", "active")
+      .order("published_at", { ascending: false })
+      .limit(100),
+  ]);
+
+  const snapshotInputs: MetricSnapshotInput[] = (snapshots ?? []).map((s) => ({
+    observedAt: String(s.observed_at),
+    impressions: s.impressions === null ? null : Number(s.impressions),
+    likes: s.likes === null ? null : Number(s.likes),
+    replies: s.replies === null ? null : Number(s.replies),
+    reposts: s.reposts === null ? null : Number(s.reposts),
+    quotes: s.quotes === null ? null : Number(s.quotes),
+    bookmarks: s.bookmarks === null ? null : Number(s.bookmarks),
+  }));
+
+  const comparablePeers: ComparablePostSample[] = (peerPosts ?? []).map((p) => ({
+    postId: String(p.id),
+    publishedAt: String(p.published_at),
+    contentFormat: p.content_format as ContentFormat,
+    ageMatchedImpressions: null,
+    ageMatchedEngagement: null,
+    lifetimeImpressions:
+      p.latest_impressions === null ? null : Number(p.latest_impressions),
+    lifetimeEngagement:
+      p.latest_engagement === null ? null : Number(p.latest_engagement),
+  }));
+
+  const computed = computeFullPostScore({
+    postId: params.postId,
+    contentFormat: params.contentFormat,
+    authorFollowers: params.authorFollowers,
+    snapshots: snapshotInputs,
+    sameAuthorPosts: comparablePeers,
+  });
+
+  const { error } = await db.from("scores").upsert(
+    {
+      post_id: params.postId,
+      formula_version: FORMULA_VERSION,
+      computed_at: new Date().toISOString(),
+      engagement_total: computed.engagementTotal,
+      engagement_rate: computed.engagementRate,
+      follower_efficiency: computed.followerEfficiency,
+      outlier_score: computed.outlier.outlierScore,
+      outlier_metric_basis: computed.outlier.metricBasis,
+      outlier_comparison_mode: computed.outlier.comparisonMode,
+      outlier_sample_size: computed.outlier.sampleSize,
+      outlier_confidence: computed.outlier.confidence,
+      velocity_per_hour: computed.kinematics.velocityPerHour,
+      velocity_metric_basis: computed.kinematics.velocityMetricBasis,
+      velocity_correction_flagged: computed.kinematics.velocityCorrectionFlagged,
+      acceleration_per_hour_sq: computed.kinematics.accelerationPerHourSq,
+      acceleration_correction_flagged: computed.kinematics.accelerationCorrectionFlagged,
+      snapshot_count: computed.snapshotCount,
+      missing_fields: computed.missingFields,
+    },
+    { onConflict: "post_id,formula_version" }
+  );
+
+  return !error;
+}

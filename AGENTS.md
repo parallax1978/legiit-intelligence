@@ -1,0 +1,7 @@
+# Project rules
+Build and deploy the X-first social intelligence product described in docs/SPEC.md. Read all project docs before coding. Use real provider data only in runtime; fixtures are permitted solely in isolated tests. No payments, checkout, subscriptions or Stripe. Other platforms are visibly In Development and never return fabricated results. Do not expose secrets, bypass platform restrictions, or enable paid collection without owner enabling collection and verified data-use rights. Use migrations, strict TypeScript, server-side authorization, RLS and automated tests. Keep a durable implementation checklist and report actual verification results and blockers. Do not declare launch complete until acceptance criteria pass. Ask only for missing credentials, permissions, material product decisions; otherwise implement independently. Never commit secrets.
+
+
+Build all specified X and platform-independent features in one complete build, not a phased release. Other platform integrations alone are deferred. Use English only. No mandatory API budget or spending approval workflow; owner manages provider spending. Read docs/BRAND.md and the attached brand PDF before designing.
+
+Use only the official X API v2 for launch data acquisition and X OAuth for connected accounts. No third-party Twitter API or scraper integration at launch. Keep a replaceable provider adapter for later migration.

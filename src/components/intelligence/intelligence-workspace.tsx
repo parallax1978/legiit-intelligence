@@ -244,7 +244,7 @@ export function IntelligenceWorkspace({
                   ? "Ask a follow-up (e.g. 'Investigate the third topic further' or 'Give me 10 original Facebook posts')..."
                   : "Ask anything in plain English (e.g. 'What controversial AI opinions are going viral?' or 'I run an SEO agency — what should I post today?')"
               }
-              className="w-full min-h-[104px] sm:min-h-[88px] resize-none rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] px-4 py-3 text-sm sm:text-base text-[#101828] dark:text-white placeholder:text-[#98A2B3] focus:outline-none focus:ring-2 focus:ring-[#8A12DC]"
+              className="w-full min-h-[116px] sm:min-h-[88px] resize-none rounded-xl border border-[#D0D5DD] dark:border-[#344054] bg-white dark:bg-[#0B111E] px-4 py-3 text-sm sm:text-base text-[#101828] dark:text-white placeholder:text-[#98A2B3] focus:outline-none focus:ring-2 focus:ring-[#8A12DC]"
             />
 
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -389,7 +389,7 @@ export function IntelligenceWorkspace({
           {/* Platform Status Strip (Explicitly marking deferred platforms In Development) */}
           <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1 text-[11px] text-[#667085] dark:text-[#98A2B3]">
             <span className="inline-flex items-center gap-1 rounded-full bg-[#8A12DC]/10 px-2.5 py-0.5 font-semibold text-[#8A12DC] dark:text-[#F472C4] whitespace-nowrap">
-              X — Active (Live Grok Research)
+              X — Active (Live)
             </span>
             {["Facebook", "Instagram", "TikTok", "YouTube"].map((p) => (
               <Link
